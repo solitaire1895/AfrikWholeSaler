@@ -25,6 +25,7 @@ import { PhotoIndexButton, TranslationFields, indexPendingPhotos, readTranslatio
 import { Card } from "@/components/ui/card";
 import { formatPrice, cn } from "@/lib/utils";
 import { useCurrency } from "@/lib/currency-context";
+import { PriceCalculator } from "@/components/admin/price-calculator";
 import {
   createProduct,
   updateProduct,
@@ -1151,6 +1152,10 @@ export function ProductsManager({
                     <Plus className="h-3 w-3" />
                     {P.addTier}
                   </button>
+                </div>
+
+                <div className="mb-2">
+                  <PriceCalculator tiers={priceTiers} onApply={(i, usd) => updatePriceTier(i, "price", usd)} />
                 </div>
 
                 <div className="space-y-2">
