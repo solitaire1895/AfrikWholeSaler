@@ -21,7 +21,7 @@ export async function syncPayment(payment: PaymentRow, event?: SaspayWebhookEven
   const supabase = createAdminClient();
   const fromEvent = event && event.data.id === remote.transaction_id ? event.data : null;
 
-  await supabase
+  const { error: updateError } = await supabase
     .from("payments")
     .update({
       status,
@@ -36,38 +36,34 @@ export async function syncPayment(payment: PaymentRow, event?: SaspayWebhookEven
       updated_at: new Date().toISOString(),
     })
     .eq("id", payment.id);
+  // Throwing makes the webhook answer 500, so SasPay retries instead of
+  // treating the payment as recorded.
+  if (updateError) throw new Error(`Could not update payment ${payment.id}: ${updateError.message}`);
 
   if (status === "SUCCESS") {
     const paidNow = fromEvent?.amount && fromEvent.currency ? { amount: fromEvent.amount, currency: fromEvent.currency } : undefined;
     // Adds this payment to the order exactly once (deposit → 'partial', then 'paid').
     const { data: applied, error: applyError } = await supabase.rpc("apply_order_payment", { p_payment: payment.id });
-    if (!applyError) {
-      const result = applied as { applied?: boolean; kind?: string; balance_due?: number } | null;
-      // Receipt only when this sync applied the payment, so webhook retries and
-      // the return-page check never send it twice.
-      if (result?.applied) {
-        await sendPaymentReceivedEmail(payment.order_id, paidNow, {
-          kind: result.kind === "deposit" ? "deposit" : "full",
-          balanceDue: Number(result.balance_due ?? 0),
-        });
-      }
-    } else {
-      // supabase/deposits.sql not run yet: previous behavior (one payment = paid).
-      const { data: newlyPaid } = await supabase
-        .from("orders")
-        .update({ payment_status: "paid", updated_at: new Date().toISOString() })
-        .eq("id", payment.order_id)
-        .neq("payment_status", "paid")
-        .select("id");
-      if (newlyPaid?.length) await sendPaymentReceivedEmail(payment.order_id, paidNow);
+    // Never fall back to marking the order paid: a deposit would count as the
+    // full amount. Throw so the webhook fails and SasPay retries.
+    if (applyError) throw new Error(`Could not apply payment ${payment.id}: ${applyError.message}`);
+    const result = applied as { applied?: boolean; kind?: string; balance_due?: number } | null;
+    // Receipt only when this sync applied the payment, so webhook retries and
+    // the return-page check never send it twice.
+    if (result?.applied) {
+      await sendPaymentReceivedEmail(payment.order_id, paidNow, {
+        kind: result.kind === "deposit" ? "deposit" : "full",
+        balanceDue: Number(result.balance_due ?? 0),
+      });
     }
   } else if (status === "FAILED") {
     // Only mark the order failed if no other attempt for it has succeeded.
-    await supabase
+    const { error: failError } = await supabase
       .from("orders")
       .update({ payment_status: "failed", updated_at: new Date().toISOString() })
       .eq("id", payment.order_id)
       .eq("payment_status", "pending");
+    if (failError) throw new Error(`Could not mark order ${payment.order_id} failed: ${failError.message}`);
   }
 
   return status;
@@ -83,10 +79,11 @@ export async function handleTransactionEvent(event: SaspayWebhookEvent) {
   const supabase = createAdminClient();
   const { id, amount, currency } = event.data;
 
-  const { data: byTxn } = await supabase
+  const { data: byTxn, error: txnError } = await supabase
     .from("payments")
     .select("id, order_id, checkout_session_id, status")
     .eq("transaction_id", id);
+  if (txnError) throw new Error(`Payment lookup failed: ${txnError.message}`);
 
   let candidates = (byTxn ?? []) as PaymentRow[];
 
@@ -99,7 +96,8 @@ export async function handleTransactionEvent(event: SaspayWebhookEvent) {
       .gte("created_at", since);
     if (amount) query = query.eq("amount", amount);
     if (currency) query = query.eq("currency", currency);
-    const { data } = await query.limit(20);
+    const { data, error } = await query.limit(20);
+    if (error) throw new Error(`Payment lookup failed: ${error.message}`);
     candidates = (data ?? []) as PaymentRow[];
   }
 
