@@ -953,6 +953,15 @@ export async function updateUserRole(userId: string, role: string): Promise<Acti
     return { success: false, error: await te("Invalid role specified.") };
   }
 
+  // Only a super admin grants or removes the super admin role (the database
+  // enforces this too).
+  if (profile.role !== "super_admin") {
+    const { data: target } = await supabase.from("profiles").select("role").eq("id", userId).maybeSingle();
+    if (role === "super_admin" || target?.role === "super_admin") {
+      return { success: false, error: await te("Only a super admin can change super admin accounts.") };
+    }
+  }
+
   const { data, error } = await supabase
     .from("profiles")
     .update({ role })
