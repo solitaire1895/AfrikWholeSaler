@@ -345,6 +345,9 @@ AS $$
   GROUP BY m.conversation_id;
 $$;
 
+-- Internal helpers: only triggers (and the server) may call these.
+REVOKE EXECUTE ON FUNCTION push_notification(UUID, TEXT, TEXT, TEXT, TEXT, JSONB) FROM PUBLIC, anon, authenticated;
+REVOKE EXECUTE ON FUNCTION support_staff_ids() FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION mark_conversation_read(UUID) TO authenticated;
 GRANT EXECUTE ON FUNCTION chat_unread_counts() TO authenticated;
 

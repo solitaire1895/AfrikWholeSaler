@@ -9,7 +9,10 @@ import { createServerClient } from "@supabase/ssr";
 export async function GET(request: NextRequest) {
   const { searchParams, origin } = request.nextUrl;
   const code = searchParams.get("code");
-  const next = searchParams.get("next") ?? "/products";
+  // Only same-site paths: "@evil.com", "//evil.com" or "/\\evil.com" would
+  // send the freshly signed-in user to another site.
+  const requested = searchParams.get("next") ?? "";
+  const next = /^\/(?![\/\\])/.test(requested) ? requested : "/products";
 
   if (code) {
     const supabase = createServerClient(

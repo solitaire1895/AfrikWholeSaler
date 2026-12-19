@@ -7,6 +7,10 @@
 --
 -- This script is IDEMPOTENT — it can be run multiple times safely.
 -- Tables, indexes, triggers, and policies use IF NOT EXISTS / DROP IF EXISTS.
+--
+-- Re-running an older file can bring back older rules. After running this
+-- or any other file again, re-run in this order: security_hardening.sql,
+-- security_fixes.sql, disk_io_optimizations.sql.
 -- ============================================================================
 
 -- ----------------------------------------------------------------------------
@@ -167,19 +171,6 @@ CREATE INDEX IF NOT EXISTS idx_sub_categories_slug ON sub_categories(slug);
 -- ----------------------------------------------------------------------------
 -- 5. Products
 -- ----------------------------------------------------------------------------
--- Add sub-category columns to products if they don't exist yet
-DO $$ BEGIN
-  ALTER TABLE products ADD COLUMN sub_category TEXT;
-EXCEPTION WHEN duplicate_column THEN NULL; END $$;
-
-DO $$ BEGIN
-  ALTER TABLE products ADD COLUMN sub_category_slug TEXT;
-EXCEPTION WHEN duplicate_column THEN NULL; END $$;
-
-DO $$ BEGIN
-  ALTER TABLE products ADD COLUMN sub_category_id UUID REFERENCES sub_categories(id) ON DELETE SET NULL;
-EXCEPTION WHEN duplicate_column THEN NULL; END $$;
-
 CREATE TABLE IF NOT EXISTS products (
   id                UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
   name              TEXT NOT NULL,
@@ -214,6 +205,21 @@ CREATE TABLE IF NOT EXISTS products (
   created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Older databases created products before sub-categories existed: add the
+-- columns there (no-op on a fresh database, where the table already has them).
+DO $$ BEGIN
+  ALTER TABLE products ADD COLUMN sub_category TEXT;
+EXCEPTION WHEN duplicate_column THEN NULL; END $$;
+
+DO $$ BEGIN
+  ALTER TABLE products ADD COLUMN sub_category_slug TEXT;
+EXCEPTION WHEN duplicate_column THEN NULL; END $$;
+
+DO $$ BEGIN
+  ALTER TABLE products ADD COLUMN sub_category_id UUID REFERENCES sub_categories(id) ON DELETE SET NULL;
+EXCEPTION WHEN duplicate_column THEN NULL; END $$;
+
 
 CREATE INDEX IF NOT EXISTS idx_products_category_slug ON products(category_slug);
 CREATE INDEX IF NOT EXISTS idx_products_sub_category_slug ON products(sub_category_slug);
@@ -486,15 +492,18 @@ ALTER TABLE conversations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE messages ENABLE ROW LEVEL SECURITY;
 ALTER TABLE staff ENABLE ROW LEVEL SECURITY;
 
--- Helper function: check if current user is staff/admin
+-- Helper functions: is the current user active staff / admin / super admin?
+-- Suspended accounts (is_active = false) get no staff powers.
 CREATE OR REPLACE FUNCTION is_staff()
 RETURNS BOOLEAN
 LANGUAGE sql
+STABLE
 SECURITY DEFINER SET search_path = public
 AS $$
   SELECT EXISTS (
     SELECT 1 FROM profiles
     WHERE id = auth.uid()
+    AND is_active IS TRUE
     AND role IN ('sales_rep', 'support_agent', 'warehouse_staff', 'logistics_staff', 'operations_manager', 'admin', 'super_admin')
   );
 $$;
@@ -502,11 +511,13 @@ $$;
 CREATE OR REPLACE FUNCTION is_admin()
 RETURNS BOOLEAN
 LANGUAGE sql
+STABLE
 SECURITY DEFINER SET search_path = public
 AS $$
   SELECT EXISTS (
     SELECT 1 FROM profiles
     WHERE id = auth.uid()
+    AND is_active IS TRUE
     AND role IN ('admin', 'super_admin')
   );
 $$;
@@ -514,11 +525,13 @@ $$;
 CREATE OR REPLACE FUNCTION is_super_admin()
 RETURNS BOOLEAN
 LANGUAGE sql
+STABLE
 SECURITY DEFINER SET search_path = public
 AS $$
   SELECT EXISTS (
     SELECT 1 FROM profiles
     WHERE id = auth.uid()
+    AND is_active IS TRUE
     AND role = 'super_admin'
   );
 $$;
@@ -705,10 +718,14 @@ DROP POLICY IF EXISTS "Messages: customer or staff inserts" ON messages;
 CREATE POLICY "Messages: customer or staff inserts"
   ON messages FOR INSERT
   WITH CHECK (
-    conversation_id IN (
-      SELECT id FROM conversations WHERE user_id = auth.uid()
+    (SELECT is_staff())
+    OR (
+      -- Customers post as themselves, never as an agent or an internal note.
+      conversation_id IN (SELECT id FROM conversations WHERE user_id = (SELECT auth.uid()))
+      AND sender_type = 'customer'
+      AND sender_id = (SELECT auth.uid())
+      AND is_internal_note = false
     )
-    OR is_staff()
   );
 
 -- ---- Staff ----
@@ -787,20 +804,12 @@ INSERT INTO storage.buckets (id, name, public)
 VALUES ('chat-attachments', 'chat-attachments', false)
 ON CONFLICT (id) DO NOTHING;
 
+-- Access is limited to the conversation's participants: see the
+-- "Chat attachments: participants read/upload" policies in
+-- chat_notifications.sql. The old "any logged-in user" policies are removed.
 DROP POLICY IF EXISTS "Chat attachments: auth read" ON storage.objects;
-CREATE POLICY "Chat attachments: auth read"
-  ON storage.objects FOR SELECT
-  USING (bucket_id = 'chat-attachments' AND auth.uid() IS NOT NULL);
-
 DROP POLICY IF EXISTS "Chat attachments: auth upload" ON storage.objects;
-CREATE POLICY "Chat attachments: auth upload"
-  ON storage.objects FOR INSERT
-  WITH CHECK (bucket_id = 'chat-attachments' AND auth.uid() IS NOT NULL);
-
 DROP POLICY IF EXISTS "Chat attachments: owner delete" ON storage.objects;
-CREATE POLICY "Chat attachments: owner delete"
-  ON storage.objects FOR DELETE
-  USING (bucket_id = 'chat-attachments' AND auth.uid() IS NOT NULL);
 
 -- customer-docs   — private bucket for KYC/customs documents (signed URLs only)
 -- quote-attachments — private bucket for quote request attachments
