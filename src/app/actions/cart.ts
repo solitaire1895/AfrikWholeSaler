@@ -9,7 +9,7 @@ import { getLocale } from "@/i18n/server";
 import { cookies } from "next/headers";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { getCurrentCustomer, mapProduct, type ProductRow } from "@/lib/queries";
+import { getCurrentCustomer, mapProduct, PRODUCT_COLUMNS, type ProductRow } from "@/lib/queries";
 import { clampQuantity, unitPriceFor } from "@/lib/pricing";
 import { sendMessage } from "@/app/actions/crud";
 import type { Product } from "@/types";
@@ -27,7 +27,6 @@ export interface CartLine {
 
 type Result<T = undefined> = { success: true; data?: T } | { success: false; error: string };
 
-const PRODUCT_COLUMNS = "*";
 
 async function requireUser() {
   const supabase = await createClient();
@@ -90,7 +89,8 @@ export async function addToCart(productId: string, quantity: number): Promise<Re
     );
 
   if (error) return { success: false, error: error.message };
-  revalidatePath("/cart");
+  // No revalidatePath: the cart UI is client state (CartProvider) and is
+  // already updated; re-rendering the current page only re-ran its queries.
   return { success: true, data: { quantity: next } };
 }
 
@@ -110,7 +110,8 @@ export async function updateCartItem(productId: string, quantity: number): Promi
     .eq("product_id", productId);
 
   if (error) return { success: false, error: error.message };
-  revalidatePath("/cart");
+  // No revalidatePath: the cart UI is client state (CartProvider) and is
+  // already updated; re-rendering the current page only re-ran its queries.
   return { success: true, data: { quantity: next } };
 }
 
@@ -120,19 +121,50 @@ export async function removeCartItem(productId: string): Promise<Result> {
 
   const { error } = await supabase.from("cart_items").delete().eq("user_id", user.id).eq("product_id", productId);
   if (error) return { success: false, error: error.message };
-  revalidatePath("/cart");
+  // No revalidatePath: the cart UI is client state (CartProvider) and is
+  // already updated; re-rendering the current page only re-ran its queries.
   return { success: true };
 }
 
 /** Moves a guest's browser cart into their account after they log in. */
 export async function mergeGuestCart(lines: { productId: string; quantity: number }[]): Promise<Result> {
-  const { user } = await requireUser();
+  const { supabase, user } = await requireUser();
   if (!user) return { success: false, error: await te("Not logged in.") };
+
+  // Same rules as addToCart for every line, but in 3 queries in total instead
+  // of 4 per line: added quantity on top of what's already in the account,
+  // never below the MOQ, inactive products skipped.
+  const added = new Map<string, number>();
   for (const line of lines.slice(0, 100)) {
     if (typeof line.productId === "string" && Number.isFinite(line.quantity)) {
-      await addToCart(line.productId, line.quantity);
+      added.set(line.productId, (added.get(line.productId) ?? 0) + line.quantity);
     }
   }
+  const ids = [...added.keys()];
+  if (ids.length === 0) return { success: true };
+
+  const [productsRes, existingRes] = await Promise.all([
+    supabase.from("products").select("id, moq, is_active").in("id", ids),
+    supabase.from("cart_items").select("product_id, quantity").eq("user_id", user.id).in("product_id", ids),
+  ]);
+  if (productsRes.error) return { success: false, error: productsRes.error.message };
+
+  const existing = new Map(
+    ((existingRes.data ?? []) as Array<{ product_id: string; quantity: number }>).map((r) => [r.product_id, r.quantity])
+  );
+  const now = new Date().toISOString();
+  const rows = ((productsRes.data ?? []) as Array<{ id: string; moq: number; is_active: boolean }>)
+    .filter((p) => p.is_active)
+    .map((p) => ({
+      user_id: user.id,
+      product_id: p.id,
+      quantity: clampQuantity((existing.get(p.id) ?? 0) + (added.get(p.id) ?? 0), p.moq),
+      updated_at: now,
+    }));
+  if (rows.length === 0) return { success: true };
+
+  const { error } = await supabase.from("cart_items").upsert(rows, { onConflict: "user_id,product_id" });
+  if (error) return { success: false, error: error.message };
   return { success: true };
 }
 

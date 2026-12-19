@@ -1,3 +1,4 @@
+import { cache } from "react";
 import { unstable_cache } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { createPublicClient } from "@/lib/supabase/public";
@@ -559,7 +560,12 @@ export async function getSubCategoryBySlug(slug: string): Promise<SubCategory | 
 
 // --- Customer ---
 
-export async function getCurrentCustomer(): Promise<Customer | null> {
+/**
+ * The logged-in user's customer row (created on first use).
+ * Memoised per request with React cache(): the dashboard layout and page both
+ * ask for it, and now share one lookup.
+ */
+export const getCurrentCustomer = cache(async (): Promise<Customer | null> => {
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return null;
@@ -603,7 +609,7 @@ export async function getCurrentCustomer(): Promise<Customer | null> {
 
   if (insertError || !newCustomer) return null;
   return mapCustomer(newCustomer as CustomerRow);
-}
+});
 
 export async function getCustomerById(id: string): Promise<Customer | null> {
   const supabase = await createClient();
@@ -900,7 +906,8 @@ export async function getMessagesByConversation(conversationId: string): Promise
 
 // --- Profile / Auth helpers ---
 
-export async function getCurrentUserProfile() {
+/** The logged-in user's profile row. Memoised per request (layout + page + isUserStaff share it). */
+export const getCurrentUserProfile = cache(async () => {
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return null;
@@ -913,7 +920,7 @@ export async function getCurrentUserProfile() {
 
   if (error || !data) return null;
   return data;
-}
+});
 
 export async function isUserStaff(): Promise<boolean> {
   const profile = await getCurrentUserProfile();

@@ -188,8 +188,8 @@ export async function sendMessage(input: {
     .update({ last_message_at: new Date().toISOString() })
     .eq("id", input.conversationId);
 
-  revalidatePath("/dashboard/messages");
-  revalidatePath("/admin/messages");
+  // No revalidatePath: both inboxes are client pages kept live by realtime;
+  // re-rendering them only re-ran the layout's auth/profile queries.
   return { success: true, data };
 }
 
@@ -207,8 +207,8 @@ export async function markMessagesRead(conversationId: string): Promise<ActionRe
 
   if (error) return { success: false, error: error.message };
 
-  revalidatePath("/dashboard/messages");
-  revalidatePath("/admin/messages");
+  // No revalidatePath: both inboxes are client pages kept live by realtime;
+  // re-rendering them only re-ran the layout's auth/profile queries.
   return { success: true };
 }
 
