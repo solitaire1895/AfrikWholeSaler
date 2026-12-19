@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -59,27 +59,37 @@ function Inbox() {
   }, []);
 
   // Live: bump conversations and unread counts as messages arrive.
+  // One subscription for the life of the page (selection and list via refs).
+  const selectedRef = useRef(selectedId);
+  const conversationsRef = useRef(conversations);
+  useEffect(() => {
+    selectedRef.current = selectedId;
+    conversationsRef.current = conversations;
+  });
   useEffect(() => {
     return subscribeToAllMessages((m) => {
       if (m.isInternalNote) return;
+      const list = conversationsRef.current;
+      if (!list) return;
+      if (!list.some((c) => c.id === m.conversationId)) {
+        load();
+        return;
+      }
       setConversations((prev) => {
         if (!prev) return prev;
         const conv = prev.find((c) => c.id === m.conversationId);
-        if (!conv) {
-          load();
-          return prev;
-        }
+        if (!conv) return prev;
         const updated: ConversationSummary = {
           ...conv,
           lastMessage: previewOf(m),
           lastSender: m.senderRole,
           lastMessageAt: m.createdAt,
-          unread: m.senderRole !== "customer" && m.conversationId !== selectedId ? conv.unread + 1 : conv.unread,
+          unread: m.senderRole !== "customer" && m.conversationId !== selectedRef.current ? conv.unread + 1 : conv.unread,
         };
         return [updated, ...prev.filter((c) => c.id !== conv.id)];
       });
     });
-  }, [load, selectedId]);
+  }, [load]);
 
   // No toasts/sound for the conversation that is open.
   useEffect(() => {
