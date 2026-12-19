@@ -107,6 +107,8 @@ export const tracking = defineMessages({
       backToOrders: "All orders",
       invoice: "Invoice",
       proforma: "Proforma",
+      overpaidTitle: "Overpayment to refund",
+      overpaidBody: "The customer paid {amount} more than the order total (for example by paying twice). Refund this amount to the customer.",
     },
   },
   fr: {
@@ -214,6 +216,8 @@ export const tracking = defineMessages({
       backToOrders: "Toutes les commandes",
       invoice: "Facture",
       proforma: "Proforma",
+      overpaidTitle: "Trop-perçu à rembourser",
+      overpaidBody: "Le client a payé {amount} de plus que le total de la commande (par exemple en payant deux fois). Remboursez ce montant au client.",
     },
   },
   es: {
@@ -321,6 +325,8 @@ export const tracking = defineMessages({
       backToOrders: "Todos los pedidos",
       invoice: "Factura",
       proforma: "Proforma",
+      overpaidTitle: "Pago en exceso a reembolsar",
+      overpaidBody: "El cliente pagó {amount} más que el total del pedido (por ejemplo, al pagar dos veces). Reembolse este importe al cliente.",
     },
   },
   zh: {
@@ -428,6 +434,8 @@ export const tracking = defineMessages({
       backToOrders: "全部订单",
       invoice: "发票",
       proforma: "形式发票",
+      overpaidTitle: "需退还的多付款",
+      overpaidBody: "客户多付了 {amount}（例如重复付款）。请将此金额退还给客户。",
     },
   },
 });
