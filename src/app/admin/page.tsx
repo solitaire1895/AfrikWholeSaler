@@ -38,8 +38,9 @@ const statusColors: Record<OrderStatus, string> = {
 export default async function AdminOverviewPage() {
   const [stats, orders, quoteRequests] = await Promise.all([
     getAdminDashboardStats(),
-    getAllOrders(),
-    getAllQuotes(),
+    // Only the 5 latest of each are shown below.
+    getAllOrders(5),
+    getAllQuotes(5),
   ]);
   const { t, format, formatNumber } = await getI18n();
   const O = t.admin.overview;

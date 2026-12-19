@@ -648,87 +648,59 @@ export async function getAllCustomers(): Promise<Customer[]> {
 
 // --- Orders ---
 
+// Orders are read together with their items in ONE query (PostgREST embed),
+// instead of one extra order_items query per order.
+const ORDER_WITH_ITEMS = "*, order_items(*)";
+
+type OrderWithItemsRow = OrderRow & { order_items: OrderItemRow[] | null };
+
+function mapOrderWithItems(orderRow: OrderWithItemsRow): Order {
+  const itemRows = [...(orderRow.order_items || [])].sort((x, y) =>
+    String((x as { created_at?: string }).created_at ?? "").localeCompare(
+      String((y as { created_at?: string }).created_at ?? "")
+    )
+  );
+  return {
+    id: orderRow.id,
+    orderNumber: orderRow.order_number,
+    customerId: orderRow.customer_id,
+    items: mapOrderItems(itemRows),
+    status: mapOrderStatus(orderRow.status),
+    totalAmount: Number(orderRow.total_amount),
+    currency: orderRow.currency,
+    paymentStatus: orderRow.payment_status as Order["paymentStatus"],
+    awaitingPrice: orderRow.awaiting_price ?? false,
+    amountPaid: Number(orderRow.amount_paid ?? 0),
+    walletApplied: Number(orderRow.wallet_applied ?? 0),
+    createdAt: orderRow.created_at,
+    updatedAt: orderRow.updated_at,
+  };
+}
+
 export async function getOrdersByCustomer(customerId: string): Promise<Order[]> {
   const supabase = await createClient();
-  const { data: ordersData, error: ordersError } = await supabase
+  const { data, error } = await supabase
     .from("orders")
-    .select("*")
+    .select(ORDER_WITH_ITEMS)
     .eq("customer_id", customerId)
     .order("created_at", { ascending: false });
 
-  if (ordersError || !ordersData) return [];
-
-  const orders = ordersData as OrderRow[];
-  const result: Order[] = [];
-
-  for (const orderRow of orders) {
-    const { data: itemsData } = await supabase
-      .from("order_items")
-      .select("*")
-      .eq("order_id", orderRow.id)
-      .order("created_at", { ascending: true });
-
-    const items = mapOrderItems((itemsData || []) as OrderItemRow[]);
-
-    result.push({
-      id: orderRow.id,
-      orderNumber: orderRow.order_number,
-      customerId: orderRow.customer_id,
-      items,
-      status: mapOrderStatus(orderRow.status),
-      totalAmount: Number(orderRow.total_amount),
-      currency: orderRow.currency,
-      paymentStatus: orderRow.payment_status as Order["paymentStatus"],
-      awaitingPrice: orderRow.awaiting_price ?? false,
-      amountPaid: Number(orderRow.amount_paid ?? 0),
-      walletApplied: Number(orderRow.wallet_applied ?? 0),
-      createdAt: orderRow.created_at,
-      updatedAt: orderRow.updated_at,
-    });
-  }
-
-  return result;
+  if (error || !data) return [];
+  return (data as OrderWithItemsRow[]).map(mapOrderWithItems);
 }
 
-export async function getAllOrders(): Promise<Order[]> {
+/** All orders, newest first. Pass `limit` when only the latest few are shown. */
+export async function getAllOrders(limit?: number): Promise<Order[]> {
   const supabase = await createClient();
-  const { data: ordersData, error: ordersError } = await supabase
+  let query = supabase
     .from("orders")
-    .select("*")
+    .select(ORDER_WITH_ITEMS)
     .order("created_at", { ascending: false });
+  if (limit) query = query.limit(limit);
+  const { data, error } = await query;
 
-  if (ordersError || !ordersData) return [];
-
-  const orders = ordersData as OrderRow[];
-  const result: Order[] = [];
-
-  for (const orderRow of orders) {
-    const { data: itemsData } = await supabase
-      .from("order_items")
-      .select("*")
-      .eq("order_id", orderRow.id)
-      .order("created_at", { ascending: true });
-
-    const items = mapOrderItems((itemsData || []) as OrderItemRow[]);
-
-    result.push({
-      id: orderRow.id,
-      orderNumber: orderRow.order_number,
-      customerId: orderRow.customer_id,
-      items,
-      status: mapOrderStatus(orderRow.status),
-      totalAmount: Number(orderRow.total_amount),
-      currency: orderRow.currency,
-      paymentStatus: orderRow.payment_status as Order["paymentStatus"],
-      awaitingPrice: orderRow.awaiting_price ?? false,
-      amountPaid: Number(orderRow.amount_paid ?? 0),
-      walletApplied: Number(orderRow.wallet_applied ?? 0),
-      createdAt: orderRow.created_at,
-      updatedAt: orderRow.updated_at,
-    });
-  }
-
-  return result;
+  if (error || !data) return [];
+  return (data as OrderWithItemsRow[]).map(mapOrderWithItems);
 }
 
 export async function getOrderById(id: string): Promise<Order | null> {
@@ -788,12 +760,15 @@ export async function getQuotesByUser(userId: string): Promise<QuoteRequest[]> {
   return (data as QuoteRow[]).map(mapQuoteRequest);
 }
 
-export async function getAllQuotes(): Promise<QuoteRequest[]> {
+/** All quote requests, newest first. Pass `limit` when only the latest few are shown. */
+export async function getAllQuotes(limit?: number): Promise<QuoteRequest[]> {
   const supabase = await createClient();
-  const { data, error } = await supabase
+  let query = supabase
     .from("quote_requests")
     .select("*")
     .order("created_at", { ascending: false });
+  if (limit) query = query.limit(limit);
+  const { data, error } = await query;
 
   if (error || !data) return [];
   return (data as QuoteRow[]).map(mapQuoteRequest);
@@ -837,37 +812,37 @@ export async function getConversationsByCustomer(customerId: string): Promise<Co
   if (error || !data) return [];
 
   const conversations = data as ConversationRow[];
-  const result: Conversation[] = [];
+  if (conversations.length === 0) return [];
 
-  for (const conv of conversations) {
-    // Get unread count (messages without read_at where sender is not customer)
-    const { count } = await supabase
+  // One query each for the unread messages and the customer's name, instead
+  // of two queries per conversation. Every conversation here belongs to the
+  // same customer.
+  const [unreadRes, customerRes] = await Promise.all([
+    supabase
       .from("messages")
-      .select("*", { count: "exact", head: true })
-      .eq("conversation_id", conv.id)
+      .select("conversation_id")
+      .in("conversation_id", conversations.map((c) => c.id))
       .is("read_at", null)
-      .neq("sender_type", "customer");
+      .neq("sender_type", "customer"),
+    supabase.from("customers").select("contact_name").eq("id", customerId).maybeSingle(),
+  ]);
 
-    // Get customer name
-    const { data: customerData } = await supabase
-      .from("customers")
-      .select("contact_name")
-      .eq("id", conv.customer_id)
-      .single();
-
-    result.push({
-      id: conv.id,
-      customerId: conv.customer_id,
-      customerName: customerData?.contact_name || "Unknown",
-      assignedAgentId: conv.assigned_agent_id,
-      priority: (conv.priority.charAt(0).toUpperCase() + conv.priority.slice(1)) as Conversation["priority"],
-      tags: conv.tags || [],
-      unreadCount: count || 0,
-      lastMessageAt: conv.last_message_at || conv.created_at,
-    });
+  const unreadByConversation = new Map<string, number>();
+  for (const row of (unreadRes.data || []) as Array<{ conversation_id: string }>) {
+    unreadByConversation.set(row.conversation_id, (unreadByConversation.get(row.conversation_id) || 0) + 1);
   }
+  const customerName = customerRes.data?.contact_name || "Unknown";
 
-  return result;
+  return conversations.map((conv) => ({
+    id: conv.id,
+    customerId: conv.customer_id,
+    customerName,
+    assignedAgentId: conv.assigned_agent_id,
+    priority: (conv.priority.charAt(0).toUpperCase() + conv.priority.slice(1)) as Conversation["priority"],
+    tags: conv.tags || [],
+    unreadCount: unreadByConversation.get(conv.id) || 0,
+    lastMessageAt: conv.last_message_at || conv.created_at,
+  }));
 }
 
 export async function getAllConversations(): Promise<Conversation[]> {
