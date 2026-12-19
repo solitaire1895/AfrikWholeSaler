@@ -71,7 +71,9 @@ export async function loadOrderTracking(
     .select(
       "id, order_number, status, payment_status, total_amount, currency, awaiting_price, created_at, shipping_address, customer_id, order_items(product_name, quantity, image_url, product_slug)"
     );
-  query = "id" in by ? query.eq("id", by.id) : query.ilike("order_number", by.orderNumber.trim());
+  // Order numbers are stored upper-case ("AW-2026-000123"): an exact match on
+  // the upper-cased input uses the unique index; ilike scanned every order.
+  query = "id" in by ? query.eq("id", by.id) : query.eq("order_number", by.orderNumber.trim().toUpperCase());
   const { data: order } = await query.maybeSingle<OrderRow>();
   if (!order) return null;
 

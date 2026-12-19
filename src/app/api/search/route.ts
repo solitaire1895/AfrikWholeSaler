@@ -28,8 +28,9 @@ function setCached(key: string, data: unknown) {
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const query = searchParams.get("q") || "";
-  const page = parseInt(searchParams.get("page") || "1");
-  const pageSize = parseInt(searchParams.get("pageSize") || "20");
+  // Clamped: a huge pageSize (e.g. 100000) made one request read the whole catalog.
+  const page = Math.max(1, parseInt(searchParams.get("page") || "1") || 1);
+  const pageSize = Math.min(50, Math.max(1, parseInt(searchParams.get("pageSize") || "20") || 20));
   const category = searchParams.get("category") || null;
   const minPrice = searchParams.get("minPrice") ? parseFloat(searchParams.get("minPrice")!) : null;
   const maxPrice = searchParams.get("maxPrice") ? parseFloat(searchParams.get("maxPrice")!) : null;
@@ -46,25 +47,26 @@ export async function GET(request: NextRequest) {
   const supabase = await createClient();
 
   // Use the PostgreSQL search_products function via RPC (returns SETOF products)
-  const { data, error } = await supabase.rpc("search_products", {
-    p_query: query,
-    p_page: page,
-    p_page_size: pageSize,
-    p_category: category,
-    p_min_price: minPrice,
-    p_max_price: maxPrice,
-    p_in_stock: inStock,
-    p_sort: sort,
-  });
-
-  // Get total count separately
-  const { data: countData } = await supabase.rpc("search_products_count", {
-    p_query: query,
-    p_category: category,
-    p_min_price: minPrice,
-    p_max_price: maxPrice,
-    p_in_stock: inStock,
-  });
+  // Results and total count run in parallel (they used to run one after the other).
+  const [{ data, error }, { data: countData }] = await Promise.all([
+    supabase.rpc("search_products", {
+      p_query: query,
+      p_page: page,
+      p_page_size: pageSize,
+      p_category: category,
+      p_min_price: minPrice,
+      p_max_price: maxPrice,
+      p_in_stock: inStock,
+      p_sort: sort,
+    }),
+    supabase.rpc("search_products_count", {
+      p_query: query,
+      p_category: category,
+      p_min_price: minPrice,
+      p_max_price: maxPrice,
+      p_in_stock: inStock,
+    }),
+  ]);
 
   if (error) {
     // Fallback: simple ILIKE search if full-text search fails
