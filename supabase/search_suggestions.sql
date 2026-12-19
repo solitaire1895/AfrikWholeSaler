@@ -74,5 +74,6 @@ AS $$
   LIMIT LEAST(GREATEST(coalesce(p_limit, 200), 1), 500);
 $$;
 
-GRANT EXECUTE ON FUNCTION log_search(TEXT, INT) TO anon, authenticated;
+-- log_search is called only by the server (/api/search/log, which rate-limits).
+REVOKE EXECUTE ON FUNCTION log_search(TEXT, INT) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION popular_searches(INT) TO anon, authenticated;
