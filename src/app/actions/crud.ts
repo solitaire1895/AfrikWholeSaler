@@ -4,7 +4,8 @@ import { rateLimit } from "@/lib/rate-limit";
 import { detectImage, detectVideo } from "@/lib/file-signature";
 import { te } from "@/i18n/errors";
 import { createClient } from "@/lib/supabase/server";
-import { revalidatePath } from "next/cache";
+import { revalidatePath, revalidateTag } from "next/cache";
+import { CATALOG_TAG } from "@/lib/queries";
 
 // ========================================================
 // Server Actions — AfrikWholesaler CRUD
@@ -187,8 +188,8 @@ export async function sendMessage(input: {
     .update({ last_message_at: new Date().toISOString() })
     .eq("id", input.conversationId);
 
-  revalidatePath("/dashboard/messages");
-  revalidatePath("/admin/messages");
+  // No revalidatePath: both inboxes are client pages kept live by realtime;
+  // re-rendering them only re-ran the layout's auth/profile queries.
   return { success: true, data };
 }
 
@@ -206,8 +207,8 @@ export async function markMessagesRead(conversationId: string): Promise<ActionRe
 
   if (error) return { success: false, error: error.message };
 
-  revalidatePath("/dashboard/messages");
-  revalidatePath("/admin/messages");
+  // No revalidatePath: both inboxes are client pages kept live by realtime;
+  // re-rendering them only re-ran the layout's auth/profile queries.
   return { success: true };
 }
 
@@ -374,6 +375,7 @@ export async function createProduct(input: {
 
   revalidatePath("/admin/products");
   revalidatePath("/products");
+  revalidateTag(CATALOG_TAG, { expire: 0 });
   return { success: true, data };
 }
 
@@ -429,6 +431,7 @@ export async function updateProduct(productId: string, input: Record<string, unk
 
   revalidatePath("/admin/products");
   revalidatePath("/products");
+  revalidateTag(CATALOG_TAG, { expire: 0 });
   return { success: true, data };
 }
 
@@ -456,6 +459,7 @@ export async function deleteProduct(productId: string): Promise<ActionResult> {
 
   revalidatePath("/admin/products");
   revalidatePath("/products");
+  revalidateTag(CATALOG_TAG, { expire: 0 });
   return { success: true };
 }
 
@@ -503,6 +507,7 @@ export async function createSubCategory(input: {
 
   revalidatePath("/admin/products");
   revalidatePath("/products");
+  revalidateTag(CATALOG_TAG, { expire: 0 });
   revalidatePath(`/categories/${input.categorySlug}`);
   return { success: true, data };
 }
@@ -533,6 +538,7 @@ export async function updateSubCategory(subCategoryId: string, input: Record<str
 
   revalidatePath("/admin/products");
   revalidatePath("/products");
+  revalidateTag(CATALOG_TAG, { expire: 0 });
   return { success: true, data };
 }
 
@@ -560,6 +566,7 @@ export async function deleteSubCategory(subCategoryId: string): Promise<ActionRe
 
   revalidatePath("/admin/products");
   revalidatePath("/products");
+  revalidateTag(CATALOG_TAG, { expire: 0 });
   return { success: true };
 }
 

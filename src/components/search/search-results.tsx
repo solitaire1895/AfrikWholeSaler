@@ -58,6 +58,17 @@ export function SearchResults({
   const [maxPrice, setMaxPrice] = useState(initialMaxPrice?.toString() || "");
   const [inStockOnly, setInStockOnly] = useState(initialInStock);
 
+  // Price inputs search once typing pauses, not on every keystroke.
+  const [debouncedMin, setDebouncedMin] = useState(minPrice);
+  const [debouncedMax, setDebouncedMax] = useState(maxPrice);
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedMin(minPrice);
+      setDebouncedMax(maxPrice);
+    }, 400);
+    return () => clearTimeout(t);
+  }, [minPrice, maxPrice]);
+
   // The request for the current filters; results are kept per request, so a
   // slow older response can never overwrite a newer one.
   const requestQuery = useMemo(() => {
@@ -66,11 +77,11 @@ export function SearchResults({
     if (selectedCategory) params.set("category", selectedCategory);
     if (selectedSort) params.set("sort", selectedSort);
     params.set("page", String(initialPage));
-    if (minPrice) params.set("minPrice", minPrice);
-    if (maxPrice) params.set("maxPrice", maxPrice);
+    if (debouncedMin) params.set("minPrice", debouncedMin);
+    if (debouncedMax) params.set("maxPrice", debouncedMax);
     if (inStockOnly) params.set("inStock", "true");
     return params.toString();
-  }, [initialQuery, selectedCategory, selectedSort, initialPage, minPrice, maxPrice, inStockOnly]);
+  }, [initialQuery, selectedCategory, selectedSort, initialPage, debouncedMin, debouncedMax, inStockOnly]);
 
   const [result, setResult] = useState<{ query: string; data: SearchResult | null } | null>(null);
   const loading = result?.query !== requestQuery;

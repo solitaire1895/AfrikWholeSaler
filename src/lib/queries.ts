@@ -1,4 +1,7 @@
+import { cache } from "react";
+import { unstable_cache } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
+import { createPublicClient } from "@/lib/supabase/public";
 import type {
   Category,
   Conversation,
@@ -359,13 +362,63 @@ function mapMessage(row: MessageRow): Message {
 // Public query functions
 // ========================================================
 
+// --- Catalog caching ---
+//
+// Public catalog reads (products, categories, sub-categories) are cached for
+// CATALOG_TTL seconds and shared by every visitor, so a page view no longer
+// hits the database each time. Admin edits call revalidateTag(CATALOG_TAG)
+// (see app/actions/crud.ts), so changes made in the admin show up at once;
+// rows written directly to the database (imports) show up within CATALOG_TTL.
+// A failed query throws inside the cached function, so errors are never
+// cached: the caller just gets an empty result for that one request, as before.
+
+export const CATALOG_TAG = "catalog";
+const CATALOG_TTL = 300;
+
+/** Every column ProductRow uses: no search_vector, translations, embeddings, etc. */
+export const PRODUCT_COLUMNS =
+  "id, name, slug, description, category, category_slug, sub_category, sub_category_slug, origin_country, image_url, images, video_url, moq, price_tiers, stock_status, badges, specs, shipping_estimate, import_tax_rate, delivery_days_min, delivery_days_max, featured, rating, review_count, is_active";
+
+const CATEGORY_COLUMNS = "id, name, slug, icon, product_count, description";
+const SUB_CATEGORY_COLUMNS =
+  "id, name, slug, description, icon, image, category_id, category_slug, product_count, is_active";
+
+function cachedCatalog<A extends unknown[], R>(key: string, fn: (...args: A) => Promise<R>) {
+  return unstable_cache(fn, ["catalog", key], { revalidate: CATALOG_TTL, tags: [CATALOG_TAG] });
+}
+
+/** Runs a cached catalog read; on a database error returns `fallback` (uncached). */
+async function orFallback<R>(read: Promise<R>, fallback: R): Promise<R> {
+  try {
+    return await read;
+  } catch {
+    return fallback;
+  }
+}
+
 // --- Products ---
 
+const readActiveProducts = cachedCatalog("products:active", async () => {
+  const { data, error } = await createPublicClient()
+    .from("products")
+    .select(PRODUCT_COLUMNS)
+    .eq("is_active", true)
+    .order("created_at", { ascending: false });
+  if (error) throw error;
+  return ((data ?? []) as ProductRow[]).map(mapProduct);
+});
+
+/** All active products, newest first (public pages; cached). */
 export async function getProducts(): Promise<Product[]> {
+  return orFallback(readActiveProducts(), []);
+}
+
+/** Same list, read fresh from the database (admin pages). */
+export async function getProductsFresh(): Promise<Product[]> {
   const supabase = await createClient();
   const { data, error } = await supabase
     .from("products")
-    .select("*")
+    .select(PRODUCT_COLUMNS)
     .eq("is_active", true)
     .order("created_at", { ascending: false });
 
@@ -373,51 +426,57 @@ export async function getProducts(): Promise<Product[]> {
   return (data as ProductRow[]).map(mapProduct);
 }
 
-export async function getFeaturedProducts(limit = 8): Promise<Product[]> {
-  const supabase = await createClient();
-  const { data, error } = await supabase
+const readFeaturedProducts = cachedCatalog("products:featured", async (limit: number) => {
+  const { data, error } = await createPublicClient()
     .from("products")
-    .select("*")
+    .select(PRODUCT_COLUMNS)
     .eq("is_active", true)
     .eq("featured", true)
     .order("rating", { ascending: false })
     .limit(limit);
+  if (error) throw error;
+  return ((data ?? []) as ProductRow[]).map(mapProduct);
+});
 
-  if (error || !data) return [];
-  return (data as ProductRow[]).map(mapProduct);
+export async function getFeaturedProducts(limit = 8): Promise<Product[]> {
+  return orFallback(readFeaturedProducts(limit), []);
 }
 
-export async function getProductBySlug(slug: string): Promise<Product | null> {
-  const supabase = await createClient();
-  const { data, error } = await supabase
+const readProductBySlug = cachedCatalog("products:slug", async (slug: string) => {
+  const { data, error } = await createPublicClient()
     .from("products")
-    .select("*")
+    .select(PRODUCT_COLUMNS)
     .eq("slug", slug)
     .eq("is_active", true)
-    .single();
+    .maybeSingle();
+  if (error) throw error;
+  return data ? mapProduct(data as ProductRow) : null;
+});
 
-  if (error || !data) return null;
-  return mapProduct(data as ProductRow);
+export async function getProductBySlug(slug: string): Promise<Product | null> {
+  return orFallback(readProductBySlug(slug), null);
 }
 
-export async function getProductsByCategory(categorySlug: string): Promise<Product[]> {
-  const supabase = await createClient();
-  const { data, error } = await supabase
+const readProductsByCategory = cachedCatalog("products:category", async (categorySlug: string) => {
+  const { data, error } = await createPublicClient()
     .from("products")
-    .select("*")
+    .select(PRODUCT_COLUMNS)
     .eq("category_slug", categorySlug)
     .eq("is_active", true)
     .order("created_at", { ascending: false });
+  if (error) throw error;
+  return ((data ?? []) as ProductRow[]).map(mapProduct);
+});
 
-  if (error || !data) return [];
-  return (data as ProductRow[]).map(mapProduct);
+export async function getProductsByCategory(categorySlug: string): Promise<Product[]> {
+  return orFallback(readProductsByCategory(categorySlug), []);
 }
 
 export async function getProductsBySubCategory(subCategorySlug: string): Promise<Product[]> {
   const supabase = await createClient();
   const { data, error } = await supabase
     .from("products")
-    .select("*")
+    .select(PRODUCT_COLUMNS)
     .eq("sub_category_slug", subCategorySlug)
     .eq("is_active", true)
     .order("created_at", { ascending: false });
@@ -428,54 +487,62 @@ export async function getProductsBySubCategory(subCategorySlug: string): Promise
 
 // --- Categories ---
 
-export async function getCategories(): Promise<Category[]> {
-  const supabase = await createClient();
-  const { data, error } = await supabase
+const readCategories = cachedCatalog("categories", async () => {
+  const { data, error } = await createPublicClient()
     .from("categories")
-    .select("*")
+    .select(CATEGORY_COLUMNS)
     .order("name", { ascending: true });
+  if (error) throw error;
+  return ((data ?? []) as CategoryRow[]).map(mapCategory);
+});
 
-  if (error || !data) return [];
-  return (data as CategoryRow[]).map(mapCategory);
+export async function getCategories(): Promise<Category[]> {
+  return orFallback(readCategories(), []);
 }
 
-export async function getCategoryBySlug(slug: string): Promise<Category | null> {
-  const supabase = await createClient();
-  const { data, error } = await supabase
+const readCategoryBySlug = cachedCatalog("categories:slug", async (slug: string) => {
+  const { data, error } = await createPublicClient()
     .from("categories")
-    .select("*")
+    .select(CATEGORY_COLUMNS)
     .eq("slug", slug)
-    .single();
+    .maybeSingle();
+  if (error) throw error;
+  return data ? mapCategory(data as CategoryRow) : null;
+});
 
-  if (error || !data) return null;
-  return mapCategory(data as CategoryRow);
+export async function getCategoryBySlug(slug: string): Promise<Category | null> {
+  return orFallback(readCategoryBySlug(slug), null);
 }
 
 // --- Sub-Categories ---
 
-export async function getSubCategories(): Promise<SubCategory[]> {
-  const supabase = await createClient();
-  const { data, error } = await supabase
+const readSubCategories = cachedCatalog("sub-categories", async () => {
+  const { data, error } = await createPublicClient()
     .from("sub_categories")
-    .select("*")
+    .select(SUB_CATEGORY_COLUMNS)
     .eq("is_active", true)
     .order("name", { ascending: true });
+  if (error) throw error;
+  return ((data ?? []) as SubCategoryRow[]).map(mapSubCategory);
+});
 
-  if (error || !data) return [];
-  return (data as SubCategoryRow[]).map(mapSubCategory);
+export async function getSubCategories(): Promise<SubCategory[]> {
+  return orFallback(readSubCategories(), []);
 }
 
-export async function getSubCategoriesByCategory(categorySlug: string): Promise<SubCategory[]> {
-  const supabase = await createClient();
-  const { data, error } = await supabase
+const readSubCategoriesByCategory = cachedCatalog("sub-categories:category", async (categorySlug: string) => {
+  const { data, error } = await createPublicClient()
     .from("sub_categories")
-    .select("*")
+    .select(SUB_CATEGORY_COLUMNS)
     .eq("category_slug", categorySlug)
     .eq("is_active", true)
     .order("name", { ascending: true });
+  if (error) throw error;
+  return ((data ?? []) as SubCategoryRow[]).map(mapSubCategory);
+});
 
-  if (error || !data) return [];
-  return (data as SubCategoryRow[]).map(mapSubCategory);
+export async function getSubCategoriesByCategory(categorySlug: string): Promise<SubCategory[]> {
+  return orFallback(readSubCategoriesByCategory(categorySlug), []);
 }
 
 export async function getSubCategoryBySlug(slug: string): Promise<SubCategory | null> {
@@ -493,7 +560,12 @@ export async function getSubCategoryBySlug(slug: string): Promise<SubCategory | 
 
 // --- Customer ---
 
-export async function getCurrentCustomer(): Promise<Customer | null> {
+/**
+ * The logged-in user's customer row (created on first use).
+ * Memoised per request with React cache(): the dashboard layout and page both
+ * ask for it, and now share one lookup.
+ */
+export const getCurrentCustomer = cache(async (): Promise<Customer | null> => {
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return null;
@@ -537,7 +609,7 @@ export async function getCurrentCustomer(): Promise<Customer | null> {
 
   if (insertError || !newCustomer) return null;
   return mapCustomer(newCustomer as CustomerRow);
-}
+});
 
 export async function getCustomerById(id: string): Promise<Customer | null> {
   const supabase = await createClient();
@@ -582,87 +654,59 @@ export async function getAllCustomers(): Promise<Customer[]> {
 
 // --- Orders ---
 
+// Orders are read together with their items in ONE query (PostgREST embed),
+// instead of one extra order_items query per order.
+const ORDER_WITH_ITEMS = "*, order_items(*)";
+
+type OrderWithItemsRow = OrderRow & { order_items: OrderItemRow[] | null };
+
+function mapOrderWithItems(orderRow: OrderWithItemsRow): Order {
+  const itemRows = [...(orderRow.order_items || [])].sort((x, y) =>
+    String((x as { created_at?: string }).created_at ?? "").localeCompare(
+      String((y as { created_at?: string }).created_at ?? "")
+    )
+  );
+  return {
+    id: orderRow.id,
+    orderNumber: orderRow.order_number,
+    customerId: orderRow.customer_id,
+    items: mapOrderItems(itemRows),
+    status: mapOrderStatus(orderRow.status),
+    totalAmount: Number(orderRow.total_amount),
+    currency: orderRow.currency,
+    paymentStatus: orderRow.payment_status as Order["paymentStatus"],
+    awaitingPrice: orderRow.awaiting_price ?? false,
+    amountPaid: Number(orderRow.amount_paid ?? 0),
+    walletApplied: Number(orderRow.wallet_applied ?? 0),
+    createdAt: orderRow.created_at,
+    updatedAt: orderRow.updated_at,
+  };
+}
+
 export async function getOrdersByCustomer(customerId: string): Promise<Order[]> {
   const supabase = await createClient();
-  const { data: ordersData, error: ordersError } = await supabase
+  const { data, error } = await supabase
     .from("orders")
-    .select("*")
+    .select(ORDER_WITH_ITEMS)
     .eq("customer_id", customerId)
     .order("created_at", { ascending: false });
 
-  if (ordersError || !ordersData) return [];
-
-  const orders = ordersData as OrderRow[];
-  const result: Order[] = [];
-
-  for (const orderRow of orders) {
-    const { data: itemsData } = await supabase
-      .from("order_items")
-      .select("*")
-      .eq("order_id", orderRow.id)
-      .order("created_at", { ascending: true });
-
-    const items = mapOrderItems((itemsData || []) as OrderItemRow[]);
-
-    result.push({
-      id: orderRow.id,
-      orderNumber: orderRow.order_number,
-      customerId: orderRow.customer_id,
-      items,
-      status: mapOrderStatus(orderRow.status),
-      totalAmount: Number(orderRow.total_amount),
-      currency: orderRow.currency,
-      paymentStatus: orderRow.payment_status as Order["paymentStatus"],
-      awaitingPrice: orderRow.awaiting_price ?? false,
-      amountPaid: Number(orderRow.amount_paid ?? 0),
-      walletApplied: Number(orderRow.wallet_applied ?? 0),
-      createdAt: orderRow.created_at,
-      updatedAt: orderRow.updated_at,
-    });
-  }
-
-  return result;
+  if (error || !data) return [];
+  return (data as OrderWithItemsRow[]).map(mapOrderWithItems);
 }
 
-export async function getAllOrders(): Promise<Order[]> {
+/** All orders, newest first. Pass `limit` when only the latest few are shown. */
+export async function getAllOrders(limit?: number): Promise<Order[]> {
   const supabase = await createClient();
-  const { data: ordersData, error: ordersError } = await supabase
+  let query = supabase
     .from("orders")
-    .select("*")
+    .select(ORDER_WITH_ITEMS)
     .order("created_at", { ascending: false });
+  if (limit) query = query.limit(limit);
+  const { data, error } = await query;
 
-  if (ordersError || !ordersData) return [];
-
-  const orders = ordersData as OrderRow[];
-  const result: Order[] = [];
-
-  for (const orderRow of orders) {
-    const { data: itemsData } = await supabase
-      .from("order_items")
-      .select("*")
-      .eq("order_id", orderRow.id)
-      .order("created_at", { ascending: true });
-
-    const items = mapOrderItems((itemsData || []) as OrderItemRow[]);
-
-    result.push({
-      id: orderRow.id,
-      orderNumber: orderRow.order_number,
-      customerId: orderRow.customer_id,
-      items,
-      status: mapOrderStatus(orderRow.status),
-      totalAmount: Number(orderRow.total_amount),
-      currency: orderRow.currency,
-      paymentStatus: orderRow.payment_status as Order["paymentStatus"],
-      awaitingPrice: orderRow.awaiting_price ?? false,
-      amountPaid: Number(orderRow.amount_paid ?? 0),
-      walletApplied: Number(orderRow.wallet_applied ?? 0),
-      createdAt: orderRow.created_at,
-      updatedAt: orderRow.updated_at,
-    });
-  }
-
-  return result;
+  if (error || !data) return [];
+  return (data as OrderWithItemsRow[]).map(mapOrderWithItems);
 }
 
 export async function getOrderById(id: string): Promise<Order | null> {
@@ -722,12 +766,15 @@ export async function getQuotesByUser(userId: string): Promise<QuoteRequest[]> {
   return (data as QuoteRow[]).map(mapQuoteRequest);
 }
 
-export async function getAllQuotes(): Promise<QuoteRequest[]> {
+/** All quote requests, newest first. Pass `limit` when only the latest few are shown. */
+export async function getAllQuotes(limit?: number): Promise<QuoteRequest[]> {
   const supabase = await createClient();
-  const { data, error } = await supabase
+  let query = supabase
     .from("quote_requests")
     .select("*")
     .order("created_at", { ascending: false });
+  if (limit) query = query.limit(limit);
+  const { data, error } = await query;
 
   if (error || !data) return [];
   return (data as QuoteRow[]).map(mapQuoteRequest);
@@ -771,37 +818,37 @@ export async function getConversationsByCustomer(customerId: string): Promise<Co
   if (error || !data) return [];
 
   const conversations = data as ConversationRow[];
-  const result: Conversation[] = [];
+  if (conversations.length === 0) return [];
 
-  for (const conv of conversations) {
-    // Get unread count (messages without read_at where sender is not customer)
-    const { count } = await supabase
+  // One query each for the unread messages and the customer's name, instead
+  // of two queries per conversation. Every conversation here belongs to the
+  // same customer.
+  const [unreadRes, customerRes] = await Promise.all([
+    supabase
       .from("messages")
-      .select("*", { count: "exact", head: true })
-      .eq("conversation_id", conv.id)
+      .select("conversation_id")
+      .in("conversation_id", conversations.map((c) => c.id))
       .is("read_at", null)
-      .neq("sender_type", "customer");
+      .neq("sender_type", "customer"),
+    supabase.from("customers").select("contact_name").eq("id", customerId).maybeSingle(),
+  ]);
 
-    // Get customer name
-    const { data: customerData } = await supabase
-      .from("customers")
-      .select("contact_name")
-      .eq("id", conv.customer_id)
-      .single();
-
-    result.push({
-      id: conv.id,
-      customerId: conv.customer_id,
-      customerName: customerData?.contact_name || "Unknown",
-      assignedAgentId: conv.assigned_agent_id,
-      priority: (conv.priority.charAt(0).toUpperCase() + conv.priority.slice(1)) as Conversation["priority"],
-      tags: conv.tags || [],
-      unreadCount: count || 0,
-      lastMessageAt: conv.last_message_at || conv.created_at,
-    });
+  const unreadByConversation = new Map<string, number>();
+  for (const row of (unreadRes.data || []) as Array<{ conversation_id: string }>) {
+    unreadByConversation.set(row.conversation_id, (unreadByConversation.get(row.conversation_id) || 0) + 1);
   }
+  const customerName = customerRes.data?.contact_name || "Unknown";
 
-  return result;
+  return conversations.map((conv) => ({
+    id: conv.id,
+    customerId: conv.customer_id,
+    customerName,
+    assignedAgentId: conv.assigned_agent_id,
+    priority: (conv.priority.charAt(0).toUpperCase() + conv.priority.slice(1)) as Conversation["priority"],
+    tags: conv.tags || [],
+    unreadCount: unreadByConversation.get(conv.id) || 0,
+    lastMessageAt: conv.last_message_at || conv.created_at,
+  }));
 }
 
 export async function getAllConversations(): Promise<Conversation[]> {
@@ -859,7 +906,8 @@ export async function getMessagesByConversation(conversationId: string): Promise
 
 // --- Profile / Auth helpers ---
 
-export async function getCurrentUserProfile() {
+/** The logged-in user's profile row. Memoised per request (layout + page + isUserStaff share it). */
+export const getCurrentUserProfile = cache(async () => {
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return null;
@@ -872,7 +920,7 @@ export async function getCurrentUserProfile() {
 
   if (error || !data) return null;
   return data;
-}
+});
 
 export async function isUserStaff(): Promise<boolean> {
   const profile = await getCurrentUserProfile();
@@ -1042,18 +1090,23 @@ export async function getCustomerDashboardStats(customerId: string): Promise<{
 
 // --- Related Products ---
 
-export async function getRelatedProducts(product: Product, limit = 4): Promise<Product[]> {
-  const supabase = await createClient();
-  const { data, error } = await supabase
-    .from("products")
-    .select("*")
-    .eq("category_slug", product.categorySlug)
-    .eq("is_active", true)
-    .neq("id", product.id)
-    .limit(limit);
+const readRelatedProducts = cachedCatalog(
+  "products:related",
+  async (categorySlug: string, productId: string, limit: number) => {
+    const { data, error } = await createPublicClient()
+      .from("products")
+      .select(PRODUCT_COLUMNS)
+      .eq("category_slug", categorySlug)
+      .eq("is_active", true)
+      .neq("id", productId)
+      .limit(limit);
+    if (error) throw error;
+    return ((data ?? []) as ProductRow[]).map(mapProduct);
+  }
+);
 
-  if (error || !data) return [];
-  return (data as ProductRow[]).map(mapProduct);
+export async function getRelatedProducts(product: Product, limit = 4): Promise<Product[]> {
+  return orFallback(readRelatedProducts(product.categorySlug, product.id, limit), []);
 }
 
 // --- Purchase Requests ---

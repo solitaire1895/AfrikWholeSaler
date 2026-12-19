@@ -35,6 +35,10 @@ export interface AppNotification {
 
 interface NotificationsValue {
   userId: string | null;
+  /** Logged-in user's email (null when logged out). */
+  userEmail: string | null;
+  /** Logged-in user's role from profiles (null when logged out or unknown). */
+  role: string | null;
   isStaff: boolean;
   notifications: AppNotification[];
   unreadCount: number;
@@ -106,7 +110,9 @@ function playChime() {
 
 export function NotificationsProvider({ children }: { children: ReactNode }) {
   const [userId, setUserId] = useState<string | null>(null);
-  const [isStaff, setIsStaff] = useState(false);
+  const [userEmail, setUserEmail] = useState<string | null>(null);
+  const [role, setRole] = useState<string | null>(null);
+  const isStaff = !!role && STAFF_ROLES.includes(role);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [toasts, setToasts] = useState<AppNotification[]>([]);
   const [desktopPermission, setDesktopPermission] = useState<NotificationPermission | "unsupported">("default");
@@ -138,24 +144,33 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  // Who is logged in (and are they staff)?
+  // Who is logged in (and what is their role)? The only place in the app that
+  // looks this up in the browser: Navbar and others read it from this context.
+  // Supabase also fires SIGNED_IN each time a hidden tab becomes visible again,
+  // so the profile is only re-read when the user actually changes.
+  const resolvedUid = useRef<string | null | undefined>(undefined);
   useEffect(() => {
     const supabase = createClient();
-    const apply = async (uid: string | null) => {
+    const apply = async (uid: string | null, email: string | null) => {
+      setUserEmail(email);
+      if (uid === resolvedUid.current) return;
+      resolvedUid.current = uid;
       setUserId(uid);
       if (!uid) {
-        setIsStaff(false);
+        setRole(null);
         setNotifications([]);
         return;
       }
       const { data: profile } = await supabase.from("profiles").select("role").eq("id", uid).maybeSingle();
-      setIsStaff(!!profile && STAFF_ROLES.includes(profile.role));
+      if (resolvedUid.current === uid) setRole(profile?.role ?? null);
     };
-    supabase.auth.getUser().then(({ data: { user } }) => apply(user?.id ?? null));
+    supabase.auth.getUser().then(({ data: { user } }) => apply(user?.id ?? null, user?.email ?? null));
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
-      if (event === "SIGNED_IN" || event === "SIGNED_OUT") apply(session?.user?.id ?? null);
+      if (event === "SIGNED_IN" || event === "SIGNED_OUT" || event === "USER_UPDATED") {
+        apply(session?.user?.id ?? null, session?.user?.email ?? null);
+      }
     });
     return () => subscription.unsubscribe();
   }, []);
@@ -204,7 +219,7 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
 
     supabase
       .from("notifications")
-      .select("*")
+      .select("id, type, title, body, link, data, read_at, created_at")
       .eq("user_id", userId)
       .order("created_at", { ascending: false })
       .limit(30)
@@ -293,6 +308,8 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
   const value = useMemo<NotificationsValue>(
     () => ({
       userId,
+      userEmail,
+      role,
       isStaff,
       notifications,
       unreadCount,
@@ -309,7 +326,7 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
         activeConversation.current = id;
       },
     }),
-    [userId, isStaff, notifications, unreadCount, unreadChats, toasts, markRead, markAllRead, desktopPermission, requestDesktop, soundOn, setSoundOn]
+    [userId, userEmail, role, isStaff, notifications, unreadCount, unreadChats, toasts, markRead, markAllRead, desktopPermission, requestDesktop, soundOn, setSoundOn]
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

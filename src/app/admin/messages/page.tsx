@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useMemo, useState, useTransition } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useTransition } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -71,15 +71,27 @@ function StaffInbox() {
   }, []);
 
   // Live list: new messages bump their conversation; unknown ones trigger a reload.
+  // One subscription for the life of the page: the selected conversation and
+  // the list are read through refs, so clicking a conversation doesn't tear
+  // the channel down and open a new one.
+  const selectedRef = useRef(selectedId);
+  const conversationsRef = useRef(conversations);
+  useEffect(() => {
+    selectedRef.current = selectedId;
+    conversationsRef.current = conversations;
+  });
   useEffect(() => {
     return subscribeToAllMessages((m) => {
+      const list = conversationsRef.current;
+      if (!list) return;
+      if (!list.some((c) => c.id === m.conversationId)) {
+        fetchConversationSummaries().then(setConversations);
+        return;
+      }
       setConversations((prev) => {
         if (!prev) return prev;
         const conv = prev.find((c) => c.id === m.conversationId);
-        if (!conv) {
-          fetchConversationSummaries().then(setConversations);
-          return prev;
-        }
+        if (!conv) return prev;
         const fromCustomer = m.senderRole === "customer";
         const updated: ConversationSummary = {
           ...conv,
@@ -87,12 +99,12 @@ function StaffInbox() {
           lastSender: m.isInternalNote ? conv.lastSender : m.senderRole,
           lastMessageAt: m.createdAt,
           status: fromCustomer && (conv.status === "resolved" || conv.status === "closed") ? "open" : conv.status,
-          unread: fromCustomer && m.conversationId !== selectedId ? conv.unread + 1 : conv.unread,
+          unread: fromCustomer && m.conversationId !== selectedRef.current ? conv.unread + 1 : conv.unread,
         };
         return [updated, ...prev.filter((c) => c.id !== conv.id)];
       });
     });
-  }, [selectedId]);
+  }, []);
 
   useEffect(() => {
     setActiveConversation(selectedId);

@@ -20,7 +20,7 @@ import { createClient } from "@/lib/supabase/client";
 import { SearchBar } from "@/components/search/search-bar";
 import { CartButton } from "@/components/cart/cart-button";
 import { NotificationBell } from "@/components/notifications/notification-bell";
-import type { User as SupabaseUser } from "@supabase/supabase-js";
+import { useNotifications } from "@/lib/notifications-context";
 import { useI18n } from "@/i18n/client";
 import { categoryName } from "@/i18n/names";
 import { LanguageSwitcher } from "@/components/layout/language-switcher";
@@ -31,8 +31,10 @@ export function Navbar() {
   const [scrolled, setScrolled] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [megaMenuOpen, setMegaMenuOpen] = useState(false);
-  const [user, setUser] = useState<SupabaseUser | null>(null);
-  const [userRole, setUserRole] = useState<string | null>(null);
+  // Login state and role come from NotificationsProvider (root layout), which
+  // resolves them once per page load instead of once per Navbar mount.
+  const { userId, userEmail, role: userRole } = useNotifications();
+  const user = userId ? { email: userEmail ?? undefined } : null;
   const [userMenuOpen, setUserMenuOpen] = useState(false);
 
   useEffect(() => {
@@ -41,47 +43,9 @@ export function Navbar() {
     return () => window.removeEventListener("scroll", handleScroll);
   }, []);
 
-  useEffect(() => {
-    const supabase = createClient();
-    supabase.auth.getUser().then(async ({ data: { user } }) => {
-      setUser(user);
-      if (user) {
-        const { data: profile } = await supabase
-          .from("profiles")
-          .select("role")
-          .eq("id", user.id)
-          .single();
-        setUserRole(profile?.role ?? null);
-      } else {
-        setUserRole(null);
-      }
-    });
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (_event, session) => {
-      const currentUser = session?.user ?? null;
-      setUser(currentUser);
-      if (currentUser) {
-        const { data: profile } = await supabase
-          .from("profiles")
-          .select("role")
-          .eq("id", currentUser.id)
-          .single();
-        setUserRole(profile?.role ?? null);
-      } else {
-        setUserRole(null);
-      }
-    });
-
-    return () => subscription.unsubscribe();
-  }, []);
-
   const handleLogout = async () => {
     const supabase = createClient();
     await supabase.auth.signOut();
-    setUser(null);
-    setUserRole(null);
     window.location.href = "/";
   };
 

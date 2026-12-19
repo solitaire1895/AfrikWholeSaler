@@ -1,13 +1,13 @@
 import Link from "next/link";
 import { PackageCheck, AlertTriangle, TrendingDown, Package } from "lucide-react";
 import { Card } from "@/components/ui/card";
-import { getProducts } from "@/lib/queries";
+import { getProductsFresh } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { getT } from "@/i18n/server";
 import { categoryName } from "@/i18n/names";
 
 export default async function AdminInventoryPage() {
-  const products = await getProducts();
+  const products = await getProductsFresh();
   const t = await getT();
   const I = t.adminCatalog.inventory;
   const stock = t.catalog.stock as Record<string, string>;

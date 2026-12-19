@@ -95,11 +95,19 @@ export function CartProvider({ children }: { children: ReactNode }) {
       setReady(true);
     };
 
-    supabase.auth.getUser().then(({ data: { user } }) => apply(!!user));
+    // Supabase fires SIGNED_IN again each time a hidden tab becomes visible;
+    // only reload the cart when the login state actually changes.
+    let resolvedUid: string | null | undefined;
+    const onUser = (uid: string | null) => {
+      if (uid === resolvedUid) return;
+      resolvedUid = uid;
+      apply(!!uid);
+    };
+    supabase.auth.getUser().then(({ data: { user } }) => onUser(user?.id ?? null));
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
-      if (event === "SIGNED_IN" || event === "SIGNED_OUT") apply(!!session?.user);
+      if (event === "SIGNED_IN" || event === "SIGNED_OUT") onUser(session?.user?.id ?? null);
     });
     return () => subscription.unsubscribe();
   }, []);
