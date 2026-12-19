@@ -1,4 +1,6 @@
+import { unstable_cache } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
+import { createPublicClient } from "@/lib/supabase/public";
 import type {
   Category,
   Conversation,
@@ -359,13 +361,63 @@ function mapMessage(row: MessageRow): Message {
 // Public query functions
 // ========================================================
 
+// --- Catalog caching ---
+//
+// Public catalog reads (products, categories, sub-categories) are cached for
+// CATALOG_TTL seconds and shared by every visitor, so a page view no longer
+// hits the database each time. Admin edits call revalidateTag(CATALOG_TAG)
+// (see app/actions/crud.ts), so changes made in the admin show up at once;
+// rows written directly to the database (imports) show up within CATALOG_TTL.
+// A failed query throws inside the cached function, so errors are never
+// cached: the caller just gets an empty result for that one request, as before.
+
+export const CATALOG_TAG = "catalog";
+const CATALOG_TTL = 300;
+
+/** Every column ProductRow uses: no search_vector, translations, embeddings, etc. */
+export const PRODUCT_COLUMNS =
+  "id, name, slug, description, category, category_slug, sub_category, sub_category_slug, origin_country, image_url, images, video_url, moq, price_tiers, stock_status, badges, specs, shipping_estimate, import_tax_rate, delivery_days_min, delivery_days_max, featured, rating, review_count, is_active";
+
+const CATEGORY_COLUMNS = "id, name, slug, icon, product_count, description";
+const SUB_CATEGORY_COLUMNS =
+  "id, name, slug, description, icon, image, category_id, category_slug, product_count, is_active";
+
+function cachedCatalog<A extends unknown[], R>(key: string, fn: (...args: A) => Promise<R>) {
+  return unstable_cache(fn, ["catalog", key], { revalidate: CATALOG_TTL, tags: [CATALOG_TAG] });
+}
+
+/** Runs a cached catalog read; on a database error returns `fallback` (uncached). */
+async function orFallback<R>(read: Promise<R>, fallback: R): Promise<R> {
+  try {
+    return await read;
+  } catch {
+    return fallback;
+  }
+}
+
 // --- Products ---
 
+const readActiveProducts = cachedCatalog("products:active", async () => {
+  const { data, error } = await createPublicClient()
+    .from("products")
+    .select(PRODUCT_COLUMNS)
+    .eq("is_active", true)
+    .order("created_at", { ascending: false });
+  if (error) throw error;
+  return ((data ?? []) as ProductRow[]).map(mapProduct);
+});
+
+/** All active products, newest first (public pages; cached). */
 export async function getProducts(): Promise<Product[]> {
+  return orFallback(readActiveProducts(), []);
+}
+
+/** Same list, read fresh from the database (admin pages). */
+export async function getProductsFresh(): Promise<Product[]> {
   const supabase = await createClient();
   const { data, error } = await supabase
     .from("products")
-    .select("*")
+    .select(PRODUCT_COLUMNS)
     .eq("is_active", true)
     .order("created_at", { ascending: false });
 
@@ -373,51 +425,57 @@ export async function getProducts(): Promise<Product[]> {
   return (data as ProductRow[]).map(mapProduct);
 }
 
-export async function getFeaturedProducts(limit = 8): Promise<Product[]> {
-  const supabase = await createClient();
-  const { data, error } = await supabase
+const readFeaturedProducts = cachedCatalog("products:featured", async (limit: number) => {
+  const { data, error } = await createPublicClient()
     .from("products")
-    .select("*")
+    .select(PRODUCT_COLUMNS)
     .eq("is_active", true)
     .eq("featured", true)
     .order("rating", { ascending: false })
     .limit(limit);
+  if (error) throw error;
+  return ((data ?? []) as ProductRow[]).map(mapProduct);
+});
 
-  if (error || !data) return [];
-  return (data as ProductRow[]).map(mapProduct);
+export async function getFeaturedProducts(limit = 8): Promise<Product[]> {
+  return orFallback(readFeaturedProducts(limit), []);
 }
 
-export async function getProductBySlug(slug: string): Promise<Product | null> {
-  const supabase = await createClient();
-  const { data, error } = await supabase
+const readProductBySlug = cachedCatalog("products:slug", async (slug: string) => {
+  const { data, error } = await createPublicClient()
     .from("products")
-    .select("*")
+    .select(PRODUCT_COLUMNS)
     .eq("slug", slug)
     .eq("is_active", true)
-    .single();
+    .maybeSingle();
+  if (error) throw error;
+  return data ? mapProduct(data as ProductRow) : null;
+});
 
-  if (error || !data) return null;
-  return mapProduct(data as ProductRow);
+export async function getProductBySlug(slug: string): Promise<Product | null> {
+  return orFallback(readProductBySlug(slug), null);
 }
 
-export async function getProductsByCategory(categorySlug: string): Promise<Product[]> {
-  const supabase = await createClient();
-  const { data, error } = await supabase
+const readProductsByCategory = cachedCatalog("products:category", async (categorySlug: string) => {
+  const { data, error } = await createPublicClient()
     .from("products")
-    .select("*")
+    .select(PRODUCT_COLUMNS)
     .eq("category_slug", categorySlug)
     .eq("is_active", true)
     .order("created_at", { ascending: false });
+  if (error) throw error;
+  return ((data ?? []) as ProductRow[]).map(mapProduct);
+});
 
-  if (error || !data) return [];
-  return (data as ProductRow[]).map(mapProduct);
+export async function getProductsByCategory(categorySlug: string): Promise<Product[]> {
+  return orFallback(readProductsByCategory(categorySlug), []);
 }
 
 export async function getProductsBySubCategory(subCategorySlug: string): Promise<Product[]> {
   const supabase = await createClient();
   const { data, error } = await supabase
     .from("products")
-    .select("*")
+    .select(PRODUCT_COLUMNS)
     .eq("sub_category_slug", subCategorySlug)
     .eq("is_active", true)
     .order("created_at", { ascending: false });
@@ -428,54 +486,62 @@ export async function getProductsBySubCategory(subCategorySlug: string): Promise
 
 // --- Categories ---
 
-export async function getCategories(): Promise<Category[]> {
-  const supabase = await createClient();
-  const { data, error } = await supabase
+const readCategories = cachedCatalog("categories", async () => {
+  const { data, error } = await createPublicClient()
     .from("categories")
-    .select("*")
+    .select(CATEGORY_COLUMNS)
     .order("name", { ascending: true });
+  if (error) throw error;
+  return ((data ?? []) as CategoryRow[]).map(mapCategory);
+});
 
-  if (error || !data) return [];
-  return (data as CategoryRow[]).map(mapCategory);
+export async function getCategories(): Promise<Category[]> {
+  return orFallback(readCategories(), []);
 }
 
-export async function getCategoryBySlug(slug: string): Promise<Category | null> {
-  const supabase = await createClient();
-  const { data, error } = await supabase
+const readCategoryBySlug = cachedCatalog("categories:slug", async (slug: string) => {
+  const { data, error } = await createPublicClient()
     .from("categories")
-    .select("*")
+    .select(CATEGORY_COLUMNS)
     .eq("slug", slug)
-    .single();
+    .maybeSingle();
+  if (error) throw error;
+  return data ? mapCategory(data as CategoryRow) : null;
+});
 
-  if (error || !data) return null;
-  return mapCategory(data as CategoryRow);
+export async function getCategoryBySlug(slug: string): Promise<Category | null> {
+  return orFallback(readCategoryBySlug(slug), null);
 }
 
 // --- Sub-Categories ---
 
-export async function getSubCategories(): Promise<SubCategory[]> {
-  const supabase = await createClient();
-  const { data, error } = await supabase
+const readSubCategories = cachedCatalog("sub-categories", async () => {
+  const { data, error } = await createPublicClient()
     .from("sub_categories")
-    .select("*")
+    .select(SUB_CATEGORY_COLUMNS)
     .eq("is_active", true)
     .order("name", { ascending: true });
+  if (error) throw error;
+  return ((data ?? []) as SubCategoryRow[]).map(mapSubCategory);
+});
 
-  if (error || !data) return [];
-  return (data as SubCategoryRow[]).map(mapSubCategory);
+export async function getSubCategories(): Promise<SubCategory[]> {
+  return orFallback(readSubCategories(), []);
 }
 
-export async function getSubCategoriesByCategory(categorySlug: string): Promise<SubCategory[]> {
-  const supabase = await createClient();
-  const { data, error } = await supabase
+const readSubCategoriesByCategory = cachedCatalog("sub-categories:category", async (categorySlug: string) => {
+  const { data, error } = await createPublicClient()
     .from("sub_categories")
-    .select("*")
+    .select(SUB_CATEGORY_COLUMNS)
     .eq("category_slug", categorySlug)
     .eq("is_active", true)
     .order("name", { ascending: true });
+  if (error) throw error;
+  return ((data ?? []) as SubCategoryRow[]).map(mapSubCategory);
+});
 
-  if (error || !data) return [];
-  return (data as SubCategoryRow[]).map(mapSubCategory);
+export async function getSubCategoriesByCategory(categorySlug: string): Promise<SubCategory[]> {
+  return orFallback(readSubCategoriesByCategory(categorySlug), []);
 }
 
 export async function getSubCategoryBySlug(slug: string): Promise<SubCategory | null> {
@@ -1042,18 +1108,23 @@ export async function getCustomerDashboardStats(customerId: string): Promise<{
 
 // --- Related Products ---
 
-export async function getRelatedProducts(product: Product, limit = 4): Promise<Product[]> {
-  const supabase = await createClient();
-  const { data, error } = await supabase
-    .from("products")
-    .select("*")
-    .eq("category_slug", product.categorySlug)
-    .eq("is_active", true)
-    .neq("id", product.id)
-    .limit(limit);
+const readRelatedProducts = cachedCatalog(
+  "products:related",
+  async (categorySlug: string, productId: string, limit: number) => {
+    const { data, error } = await createPublicClient()
+      .from("products")
+      .select(PRODUCT_COLUMNS)
+      .eq("category_slug", categorySlug)
+      .eq("is_active", true)
+      .neq("id", productId)
+      .limit(limit);
+    if (error) throw error;
+    return ((data ?? []) as ProductRow[]).map(mapProduct);
+  }
+);
 
-  if (error || !data) return [];
-  return (data as ProductRow[]).map(mapProduct);
+export async function getRelatedProducts(product: Product, limit = 4): Promise<Product[]> {
+  return orFallback(readRelatedProducts(product.categorySlug, product.id, limit), []);
 }
 
 // --- Purchase Requests ---

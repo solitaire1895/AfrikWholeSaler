@@ -1,9 +1,9 @@
-import { getProducts, getCategories, getSubCategories } from "@/lib/queries";
+import { getProductsFresh, getCategories, getSubCategories } from "@/lib/queries";
 import { ProductsManager } from "@/components/admin/products-manager";
 
 export default async function AdminProductsPage() {
   const [products, categories, subCategories] = await Promise.all([
-    getProducts(),
+    getProductsFresh(),
     getCategories(),
     getSubCategories(),
   ]);
