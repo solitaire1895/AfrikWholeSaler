@@ -50,7 +50,7 @@ interface ProductsManagerProps {
 
 export function ProductsManager({
   products: initialProducts,
-  drafts = [],
+  drafts: initialDrafts = [],
   categories,
   subCategories,
 }: ProductsManagerProps) {
@@ -65,6 +65,9 @@ export function ProductsManager({
   const [bulkChoice, setBulkChoice] = useState("");
   const B = t.ops.bulk;
   const [notice, setNotice] = useState<string | null>(null);
+  // Drafts are kept in local state too, so adding a photo to one moves it to
+  // the product list without reloading the whole catalogue from the server.
+  const [drafts, setDrafts] = useState(initialDrafts);
   const isDraft = (p: Product | null) => !!p && drafts.some((d) => d.id === p.id);
   const stock = t.catalog.stock as Record<string, string>;
   const [products, setProducts] = useState(initialProducts);
@@ -74,9 +77,14 @@ export function ProductsManager({
   // When the server sends a fresh list (after router.refresh), start from it.
   // Done during render rather than in an effect, which would render twice.
   const [syncedFrom, setSyncedFrom] = useState(initialProducts);
+  const [syncedDraftsFrom, setSyncedDraftsFrom] = useState(initialDrafts);
   if (syncedFrom !== initialProducts) {
     setSyncedFrom(initialProducts);
     setProducts(initialProducts);
+  }
+  if (syncedDraftsFrom !== initialDrafts) {
+    setSyncedDraftsFrom(initialDrafts);
+    setDrafts(initialDrafts);
   }
   const [showForm, setShowForm] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
@@ -217,7 +225,7 @@ export function ProductsManager({
       const result = await deleteProduct(productId);
       if (result.success) {
         setProducts((prev) => prev.filter((p) => p.id !== productId));
-        if (drafts.some((d) => d.id === productId)) router.refresh();
+        setDrafts((prev) => prev.filter((d) => d.id !== productId));
       } else {
         setError(result.error || C.failed);
       }
@@ -407,12 +415,35 @@ export function ProductsManager({
       if (editingProduct) {
         const wasDraft = isDraft(editingProduct);
         const result = await updateProduct(editingProduct.id, { ...input, publish: wasDraft });
-        // Camera search: index the new photo from this browser, in the background.
-        if (result.success) indexPendingPhotos().catch(() => {});
+        // Camera search: index this product's photo from this browser, in the background.
+        if (result.success) indexPendingPhotos([editingProduct.id]).catch(() => {});
         if (result.success && wasDraft) {
-          // Leaves the "needs media" list (and goes live once it has a photo).
+          // Leaves the "needs media" list and goes live once it has a photo,
+          // without reloading the whole catalogue.
+          const published = input.images.length > 0;
+          if (published) {
+            const live: Product = {
+              ...editingProduct,
+              name: input.name,
+              slug: input.slug,
+              description: input.description,
+              translations: input.translations,
+              category: input.category,
+              categorySlug: input.categorySlug,
+              subCategory: input.subCategory,
+              subCategorySlug: input.subCategorySlug,
+              originCountry: input.originCountry,
+              images: input.images,
+              videoUrl: input.videoUrl,
+              moq: input.moq,
+              priceTiers: input.priceTiers,
+              stockStatus: input.stockStatus as Product["stockStatus"],
+              featured: input.featured,
+            };
+            setDrafts((prev) => prev.filter((d) => d.id !== editingProduct.id));
+            setProducts((prev) => [live, ...prev]);
+          }
           closeForm();
-          router.refresh();
           return;
         }
         if (result.success) {
@@ -449,7 +480,8 @@ export function ProductsManager({
       } else {
         const result = await createProduct(input);
         // Camera search: index the new photo from this browser, in the background.
-        if (result.success) indexPendingPhotos().catch(() => {});
+        const newId = (result.data as { id?: string } | undefined)?.id;
+        if (result.success && newId) indexPendingPhotos([newId]).catch(() => {});
         if (result.success) {
           // Fetch the fresh list from the server without reloading the page.
           closeForm();

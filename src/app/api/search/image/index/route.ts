@@ -20,9 +20,14 @@ const MODEL = /^[a-z0-9_.-]{1,40}$/i;
 
 export async function GET(request: Request) {
   if (!(await isAdmin())) return Response.json({ error: "forbidden" }, { status: 403 });
-  const model = new URL(request.url).searchParams.get("model") ?? "";
+  const params = new URL(request.url).searchParams;
+  const model = params.get("model") ?? "";
   if (!MODEL.test(model)) return Response.json({ error: "bad_model" }, { status: 400 });
-  return Response.json(await pendingProductPhotos(model, 40), { headers: { "Cache-Control": "no-store" } });
+  // ?ids=a,b: only these products (after a save), instead of the whole catalogue.
+  const ids = (params.get("ids") ?? "").split(",").filter((id) => /^[0-9a-f-]{36}$/i.test(id));
+  return Response.json(await pendingProductPhotos(model, 40, ids.length ? ids : undefined), {
+    headers: { "Cache-Control": "no-store" },
+  });
 }
 
 export async function POST(request: Request) {

@@ -18,33 +18,56 @@ export function parseEmbedding(value: unknown): number[] | null {
 /** pgvector text form: "[0.1,0.2,...]". */
 export const toVector = (v: number[]) => `[${v.join(",")}]`;
 
-type ProductPhotoRow = { id: string; images: string[] | null; image_url: string | null };
-const mainPhoto = (p: ProductPhotoRow) => p.images?.[0] || p.image_url || null;
+type ProductPhotoRow = { id: string; photo: string | null; image_url: string | null };
+const mainPhoto = (p: ProductPhotoRow) => p.photo || p.image_url || null;
 
 /** Stored key: "<model>|<photo url>", so a photo change or a new model both re-index. */
 export const indexKey = (model: string, url: string) => `${model}|${url}`;
 
-/** Active products whose main photo has no embedding for `model` yet. */
-export async function pendingProductPhotos(model: string, limit = 50) {
+/**
+ * Active products whose main photo has no embedding for `model` yet.
+ * With `productIds` only those products are checked (two small queries, used
+ * after a save). Without, the whole catalogue is scanned, reading only the
+ * product id and its first photo (the "Index photos" button).
+ */
+export async function pendingProductPhotos(model: string, limit = 50, productIds?: string[]) {
   const { createAdminClient } = await import("@/lib/supabase/admin");
   const db = createAdminClient();
+  const PHOTO_COLUMNS = "id, image_url, photo:images->>0";
 
-  // PostgREST returns at most 1000 rows per request: page through.
-  async function all<T>(table: string, columns: string, active: boolean) {
-    const out: T[] = [];
-    for (let from = 0; from < 50_000; from += 1000) {
-      let q = db.from(table).select(columns).order(table === "products" ? "id" : "product_id").range(from, from + 999);
-      if (active) q = q.eq("is_active", true);
-      const { data } = await q;
-      out.push(...((data ?? []) as T[]));
-      if (!data || data.length < 1000) break;
+  let products: ProductPhotoRow[];
+  let done: { product_id: string; image_url: string }[];
+
+  if (productIds?.length) {
+    const ids = productIds.slice(0, 50);
+    const [p, e] = await Promise.all([
+      db.from("products").select(PHOTO_COLUMNS).eq("is_active", true).in("id", ids),
+      db.from("product_image_embeddings").select("product_id, image_url").in("product_id", ids),
+    ]);
+    if (p.error) throw p.error;
+    if (e.error) throw e.error;
+    products = (p.data ?? []) as unknown as ProductPhotoRow[];
+    done = (e.data ?? []) as { product_id: string; image_url: string }[];
+  } else {
+    // PostgREST returns at most 1000 rows per request: page through.
+    async function all<T>(table: string, columns: string, active: boolean) {
+      const out: T[] = [];
+      for (let from = 0; from < 50_000; from += 1000) {
+        let q = db.from(table).select(columns).order(table === "products" ? "id" : "product_id").range(from, from + 999);
+        if (active) q = q.eq("is_active", true);
+        const { data, error } = await q;
+        if (error) throw error;
+        out.push(...((data ?? []) as T[]));
+        if (!data || data.length < 1000) break;
+      }
+      return out;
     }
-    return out;
+    [products, done] = await Promise.all([
+      all<ProductPhotoRow>("products", PHOTO_COLUMNS, true),
+      all<{ product_id: string; image_url: string }>("product_image_embeddings", "product_id, image_url", false),
+    ]);
   }
-  const [products, done] = await Promise.all([
-    all<ProductPhotoRow>("products", "id, images, image_url", true),
-    all<{ product_id: string; image_url: string }>("product_image_embeddings", "product_id, image_url", false),
-  ]);
+
   const indexed = new Map(done.map((d) => [d.product_id, d.image_url]));
   const todo = products.flatMap((p) => {
     const url = mainPhoto(p);

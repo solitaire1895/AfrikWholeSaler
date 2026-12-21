@@ -438,8 +438,25 @@ export async function importProducts(
   const catById = new Map((cats ?? []).map((c) => [c.id, c]));
   const subById = new Map((subs ?? []).map((s) => [s.id, s]));
 
-  let created = 0;
+  // Slugs: read the taken ones once (1000 per page, the API's limit),
+  // instead of one query per row.
+  const taken = new Set<string>();
+  for (let from = 0; from < 100_000; from += 1000) {
+    const { data: page, error: slugError } = await supabase.from("products").select("slug").order("slug").range(from, from + 999);
+    if (slugError) return { success: false, error: slugError.message };
+    for (const p of page ?? []) taken.add(p.slug as string);
+    if (!page || page.length < 1000) break;
+  }
+  const nextSlug = (wanted: string) => {
+    const base = slugify(wanted) || "product";
+    let slug = base;
+    for (let n = 2; taken.has(slug); n++) slug = `${base}-${n}`;
+    taken.add(slug);
+    return slug;
+  };
+
   const failed: { line: number; error: string }[] = [];
+  const ready: { line: number; record: Record<string, unknown> }[] = [];
   for (const row of rows) {
     const cat = catById.get(row.categoryId);
     const sub = row.subCategoryId ? subById.get(row.subCategoryId) : null;
@@ -449,9 +466,9 @@ export async function importProducts(
       failed.push({ line: row.line, error: await te("Invalid category or price on this row.") });
       continue;
     }
-    const { error } = await supabase.from("products").insert({
+    ready.push({ line: row.line, record: {
       name,
-      slug: await uniqueProductSlug(supabase, name),
+      slug: nextSlug(name),
       description: String(row.description ?? "").slice(0, 5000),
       category: cat.name,
       category_slug: cat.slug,
@@ -476,9 +493,24 @@ export async function importProducts(
       delivery_days_min: row.deliveryDaysMin || null,
       delivery_days_max: row.deliveryDaysMax || null,
       is_active: false, // published when the first photo is added
-    });
-    if (error) failed.push({ line: row.line, error: error.message });
-    else created++;
+    } });
+  }
+
+  // Saved 100 rows per request (one write instead of 100). If a batch is
+  // refused, its rows are retried one by one so each error keeps its line.
+  let created = 0;
+  for (let i = 0; i < ready.length; i += 100) {
+    const chunk = ready.slice(i, i + 100);
+    const { error } = await supabase.from("products").insert(chunk.map((c) => c.record));
+    if (!error) {
+      created += chunk.length;
+      continue;
+    }
+    for (const c of chunk) {
+      const { error: rowError } = await supabase.from("products").insert(c.record);
+      if (rowError) failed.push({ line: c.line, error: rowError.message });
+      else created++;
+    }
   }
 
   revalidatePath("/admin/products");

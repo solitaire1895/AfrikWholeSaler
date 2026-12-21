@@ -68,13 +68,26 @@ export function readTranslations(formData: FormData): NonNullable<Product["trans
 /**
  * Embeds the product photos that aren't indexed yet, in this browser
  * (the server can't run the model). Returns how many were indexed.
+ * With `productIds`, only those products are checked (after a save), which
+ * is a couple of tiny queries instead of a scan of the whole catalogue.
+ * Only one run at a time: saving several products quickly queues them
+ * instead of starting parallel runs that would embed the same photos twice.
  */
-export async function indexPendingPhotos(onProgress?: (done: number) => void): Promise<number> {
+let indexing: Promise<number> = Promise.resolve(0);
+
+export function indexPendingPhotos(productIds?: string[], onProgress?: (done: number) => void): Promise<number> {
+  const run = indexing.catch(() => 0).then(() => runIndexing(productIds, onProgress));
+  indexing = run;
+  return run;
+}
+
+async function runIndexing(productIds?: string[], onProgress?: (done: number) => void): Promise<number> {
   const { embedBlob, MODEL_TAG } = await import("@/lib/visual-search-client");
+  const only = productIds?.length ? `&ids=${productIds.slice(0, 50).join(",")}` : "";
   let total = 0;
   const failed = new Set<string>();
   for (let round = 0; round < 500; round++) {
-    const res = await fetch(`/api/search/image/index?model=${MODEL_TAG}`, { cache: "no-store" });
+    const res = await fetch(`/api/search/image/index?model=${MODEL_TAG}${only}`, { cache: "no-store" });
     const json = (await res.json().catch(() => ({}))) as { items?: { id: string; url: string }[]; error?: string };
     if (!res.ok) throw new Error(json.error || String(res.status));
     const items = (json.items ?? []).filter((i) => !failed.has(i.id));
@@ -100,6 +113,7 @@ export async function indexPendingPhotos(onProgress?: (done: number) => void): P
       total += batch.length;
       onProgress?.(total);
     }
+    if (only) break; // a save's own products: one pass is enough
   }
   return total;
 }
@@ -117,7 +131,7 @@ export function PhotoIndexButton() {
     setMessage(null);
     setDone(0);
     try {
-      const total = await indexPendingPhotos(setDone);
+      const total = await indexPendingPhotos(undefined, setDone);
       setMessage(format(T.indexDone, { n: total }));
     } catch (err) {
       setMessage(format(T.indexFailed, { error: err instanceof Error ? err.message : String(err) }));
