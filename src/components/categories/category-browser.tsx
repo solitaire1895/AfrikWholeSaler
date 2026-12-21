@@ -1,9 +1,9 @@
 "use client";
 
 import { NotFoundChat } from "@/components/search/not-found-chat";
-import { useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { ChevronRight, Package, ArrowRight } from "lucide-react";
 import { Navbar } from "@/components/layout/navbar";
 import { Footer } from "@/components/layout/footer";
@@ -16,18 +16,39 @@ import { categoryName, subCategoryName } from "@/i18n/names";
 export function CategoryBrowser({
   category,
   subCategories,
+  subCategory,
   products,
   allCategories,
 }: {
   category: Category;
   subCategories: SubCategory[];
+  /** Set on /categories/<category>/<sub>: `products` then holds only that sub-category. */
+  subCategory?: SubCategory | null;
   products: Product[];
   allCategories: Category[];
 }) {
-  const [selectedSubCategory, setSelectedSubCategory] = useState<string>("all");
   const { t, format } = useI18n();
   const C = t.catalog.category;
   const name = categoryName(t, category.slug, category.name);
+
+  // Each sub-category has its own page (/categories/<category>/<sub>), so the
+  // buttons are real links search engines can follow. The selection comes from
+  // the address; with the whole category already loaded, a click only changes
+  // the address (no server round trip) and filters here, as instantly as before.
+  const pathname = usePathname() ?? "";
+  const base = `/categories/${category.slug}`;
+  const at = pathname.indexOf(base);
+  const prefix = at > 0 ? pathname.slice(0, at) : ""; // "/en" for English, "" for French
+  const fromUrl = at >= 0 ? decodeURIComponent(pathname.slice(at + base.length).split("/")[1] ?? "") : "";
+  const selected = subCategories.find((s) => s.slug === fromUrl) ?? subCategory ?? null;
+  const selectedSubCategory = selected?.slug ?? "all";
+  const subHref = (slug?: string) => `${prefix}${base}${slug ? `/${encodeURIComponent(slug)}` : ""}`;
+  const onSubClick = (e: React.MouseEvent<HTMLAnchorElement>, href: string) => {
+    if (subCategory || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return; // normal navigation
+    e.preventDefault();
+    window.history.pushState(null, "", href);
+  };
+  const selectedName = selected ? subCategoryName(t, selected.slug, selected.name) : null;
 
   const categoryProducts = products.filter((p) => {
     if (p.categorySlug !== category.slug) return false;
@@ -51,9 +72,17 @@ export function CategoryBrowser({
                 {t.catalog.list.products}
               </Link>
               <ChevronRight className="h-3.5 w-3.5" />
-              <span className="text-text-primary font-medium">
-                {name}
-              </span>
+              {selectedName ? (
+                <>
+                  <Link href={subHref()} onClick={(e) => onSubClick(e, subHref())} className="hover:text-brand">
+                    {name}
+                  </Link>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                  <span className="text-text-primary font-medium">{selectedName}</span>
+                </>
+              ) : (
+                <span className="text-text-primary font-medium">{name}</span>
+              )}
             </nav>
           </div>
         </div>
@@ -81,11 +110,12 @@ export function CategoryBrowser({
                     <Package className="h-6 w-6 text-gold" />
                   </div>
                 </div>
+                {selectedName && <p className="text-sm font-medium text-white/70">{name}</p>}
                 <h1 className="text-3xl sm:text-4xl font-bold text-white tracking-tight">
-                  {name}
+                  {selectedName ?? name}
                 </h1>
                 <p className="mt-2 text-white/70 text-sm sm:text-base">
-                  {format(C.available, { n: category.productCount })}
+                  {format(C.available, { n: selected ? selected.productCount : category.productCount })}
                 </p>
               </div>
             </div>
@@ -98,8 +128,10 @@ export function CategoryBrowser({
             <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-4">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-sm font-semibold text-navy mr-2">{C.subCategories}</span>
-                <button
-                  onClick={() => setSelectedSubCategory("all")}
+                <Link
+                  href={subHref()}
+                  onClick={(e) => onSubClick(e, subHref())}
+                  aria-current={selectedSubCategory === "all" ? "page" : undefined}
                   className={cn(
                     "rounded-full px-3 py-1.5 text-xs font-medium transition-colors",
                     selectedSubCategory === "all"
@@ -108,11 +140,13 @@ export function CategoryBrowser({
                   )}
                 >
                   {C.all}
-                </button>
+                </Link>
                 {subCategories.map((subCat) => (
-                  <button
+                  <Link
                     key={subCat.id}
-                    onClick={() => setSelectedSubCategory(subCat.slug)}
+                    href={subHref(subCat.slug)}
+                    onClick={(e) => onSubClick(e, subHref(subCat.slug))}
+                    aria-current={selectedSubCategory === subCat.slug ? "page" : undefined}
                     className={cn(
                       "rounded-full px-3 py-1.5 text-xs font-medium transition-colors",
                       selectedSubCategory === subCat.slug
@@ -122,7 +156,7 @@ export function CategoryBrowser({
                   >
                     {subCategoryName(t, subCat.slug, subCat.name)}
                     <span className="ml-1 opacity-60">({subCat.productCount})</span>
-                  </button>
+                  </Link>
                 ))}
               </div>
             </div>
