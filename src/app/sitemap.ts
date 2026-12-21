@@ -64,7 +64,12 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
         .eq("is_active", true)
         .order("id")
         .range(from, from + PAGE - 1);
-      if (error) throw error;
+      // A database error must not fail a deploy (the sitemap is also built
+      // then): list what was read; the next hourly rebuild fills the rest.
+      if (error) {
+        console.error("sitemap: products", error.message);
+        break;
+      }
       out.push(...((data ?? []) as unknown as ProductRow[]));
       if (!data || data.length < PAGE) break;
     }
@@ -72,7 +77,10 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   }
 
   const [products, { data: categories }, { data: subCategories }] = await Promise.all([
-    allProducts(),
+    allProducts().catch((err: unknown) => {
+      console.error("sitemap: products", err instanceof Error ? err.message : err);
+      return [] as ProductRow[];
+    }),
     supabase.from("categories").select("slug, updated_at"),
     supabase.from("sub_categories").select("slug, category_slug, updated_at").eq("is_active", true).gt("product_count", 0),
   ]);
