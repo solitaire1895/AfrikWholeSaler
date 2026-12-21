@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useState, useMemo, useTransition } from "react";
+import { useRouter } from "next/navigation";
 import Image from "next/image";
 import Link from "next/link";
 import {
@@ -16,9 +17,11 @@ import {
   Clock,
   CheckCircle2,
   Loader2,
+  XCircle,
 } from "lucide-react";
 import { useFormStatus } from "react-dom";
 import { payOrder } from "@/app/actions/payments";
+import { cancelOrder } from "@/app/actions/cart";
 import { Card } from "@/components/ui/card";
 import { ButtonLink } from "@/components/ui/button";
 import { formatPrice, cn } from "@/lib/utils";
@@ -36,6 +39,11 @@ const statusColors: Record<OrderStatus, string> = {
   Delivered: "bg-success/10 text-success border-success/20",
   Cancelled: "bg-error/10 text-error border-error/20",
 };
+
+// Before sourcing starts; keep in sync with CANCELLABLE in src/app/actions/cart.ts.
+const cancellable: OrderStatus[] = ["Pending", "Confirmed"];
+/** Tracking opens once something has been paid (the full amount or the deposit). */
+const hasPaid = (o: Order) => o.paymentStatus === "paid" || o.paymentStatus === "partial" || (o.amountPaid ?? 0) > 0;
 
 const statusFilters: (OrderStatus | "All")[] = [
   "All",
@@ -70,6 +78,57 @@ function PayButton({ failed, label, secondary }: { failed?: boolean; label?: str
   );
 }
 
+const needsPayment = (o: Order) => o.status !== "Cancelled" && o.paymentStatus !== "paid";
+
+/** Pay now / deposit / balance buttons for an unpaid order. */
+function PaymentActions({ order }: { order: Order }) {
+  const { t, format } = useI18n();
+  const O = t.account.orders;
+  if (order.awaitingPrice) {
+    return (
+      <span
+        title={O.awaitingPriceHint}
+        className="flex h-9 items-center gap-1.5 rounded-[var(--radius-button)] bg-gold-light px-4 text-xs font-semibold text-navy"
+      >
+        <Clock className="h-3.5 w-3.5 text-gold" />
+        {O.awaitingPrice}
+      </span>
+    );
+  }
+  if (canPayDeposit(order)) {
+    // Big order: 30% now, or everything at once.
+    return (
+      <>
+        <form action={payOrder.bind(null, order.id, "deposit")}>
+          <PayButton label={format(O.payDeposit, { amount: formatPrice(depositAmount(order), order.currency) })} />
+        </form>
+        <form action={payOrder.bind(null, order.id, "full")}>
+          <PayButton secondary label={O.payFull} />
+        </form>
+      </>
+    );
+  }
+  if ((order.amountPaid ?? 0) > 0) {
+    // Deposit paid: the balance is due before shipping.
+    return (
+      <>
+        <span className="flex h-9 items-center gap-1.5 rounded-[var(--radius-button)] bg-success/10 px-4 text-xs font-semibold text-success">
+          <CreditCard className="h-3.5 w-3.5" />
+          {O.depositPaid}
+        </span>
+        <form action={payOrder.bind(null, order.id, "full")}>
+          <PayButton label={format(O.payBalance, { amount: formatPrice(balanceDue(order), order.currency) })} />
+        </form>
+      </>
+    );
+  }
+  return (
+    <form action={payOrder.bind(null, order.id, "full")}>
+      <PayButton failed={order.paymentStatus === "failed"} />
+    </form>
+  );
+}
+
 export function OrdersList({
   orders,
   placed,
@@ -85,6 +144,24 @@ export function OrdersList({
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<OrderStatus | "All">("All");
   const [expandedOrder, setExpandedOrder] = useState<string | null>(null);
+  const router = useRouter();
+  const [confirming, setConfirming] = useState<Order | null>(null);
+  const [cancelError, setCancelError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [isCancelling, startCancel] = useTransition();
+
+  function confirmCancel(order: Order) {
+    startCancel(async () => {
+      const res = await cancelOrder(order.id);
+      if (!res.success) {
+        setCancelError(res.error ?? null);
+        return;
+      }
+      setConfirming(null);
+      setNotice(format(O.cancelled, { order: order.orderNumber }));
+      router.refresh();
+    });
+  }
 
   const filteredOrders = useMemo(() => {
     let result = [...orders];
@@ -125,6 +202,11 @@ export function OrdersList({
             </p>
           </div>
         </div>
+      )}
+      {notice && (
+        <p role="status" className="rounded-[var(--radius-lg)] border border-border bg-surface p-4 text-sm text-navy">
+          {notice}
+        </p>
       )}
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -233,6 +315,21 @@ export function OrdersList({
                   )}
                 </button>
 
+                {/* Payment: always visible, never hidden inside the details */}
+                {needsPayment(order) && (
+                  <div className="flex flex-col gap-3 border-t border-border bg-brand-light/30 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+                    <p className="text-sm">
+                      <span className="text-text-secondary">{O.orderTotal} </span>
+                      <span className="font-bold text-navy">
+                        {order.awaitingPrice ? O.awaitingPrice : formatPrice(order.totalAmount, order.currency)}
+                      </span>
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <PaymentActions order={order} />
+                    </div>
+                  </div>
+                )}
+
                 {/* Order Details (expanded) */}
                 {isExpanded && (
                   <div className="border-t border-border p-4 space-y-4 bg-surface-secondary/30">
@@ -290,47 +387,11 @@ export function OrdersList({
                         </p>
                       </div>
                       <div className="flex flex-wrap gap-2">
-                        {order.paymentStatus === "paid" ? (
+                        {order.paymentStatus === "paid" && (
                           <span className="flex h-9 items-center gap-1.5 rounded-[var(--radius-button)] bg-success/10 px-4 text-xs font-semibold text-success">
                             <CreditCard className="h-3.5 w-3.5" />
                             {O.paid}
                           </span>
-                        ) : order.awaitingPrice ? (
-                          <span
-                            title={O.awaitingPriceHint}
-                            className="flex h-9 items-center gap-1.5 rounded-[var(--radius-button)] bg-gold-light px-4 text-xs font-semibold text-navy"
-                          >
-                            <Clock className="h-3.5 w-3.5 text-gold" />
-                            {O.awaitingPrice}
-                          </span>
-                        ) : (
-                          order.status !== "Cancelled" &&
-                          (canPayDeposit(order) ? (
-                            // Big order: 30% now, or everything at once.
-                            <>
-                              <form action={payOrder.bind(null, order.id, "deposit")}>
-                                <PayButton label={format(O.payDeposit, { amount: formatPrice(depositAmount(order), order.currency) })} />
-                              </form>
-                              <form action={payOrder.bind(null, order.id, "full")}>
-                                <PayButton secondary label={O.payFull} />
-                              </form>
-                            </>
-                          ) : (order.amountPaid ?? 0) > 0 ? (
-                            // Deposit paid: the balance is due before shipping.
-                            <>
-                              <span className="flex h-9 items-center gap-1.5 rounded-[var(--radius-button)] bg-success/10 px-4 text-xs font-semibold text-success">
-                                <CreditCard className="h-3.5 w-3.5" />
-                                {O.depositPaid}
-                              </span>
-                              <form action={payOrder.bind(null, order.id, "full")}>
-                                <PayButton label={format(O.payBalance, { amount: formatPrice(balanceDue(order), order.currency) })} />
-                              </form>
-                            </>
-                          ) : (
-                            <form action={payOrder.bind(null, order.id, "full")}>
-                              <PayButton failed={order.paymentStatus === "failed"} />
-                            </form>
-                          ))
                         )}
                         <a
                           href={`/api/invoices/${order.id}?download=1`}
@@ -339,6 +400,7 @@ export function OrdersList({
                           <Download className="h-3.5 w-3.5" />
                           {order.paymentStatus === "paid" ? O.invoice : O.proforma}
                         </a>
+                        {hasPaid(order) ? (
                         <Link
                           href={`/dashboard/orders/${order.id}`}
                           className="flex h-9 items-center gap-1.5 rounded-[var(--radius-button)] bg-brand px-4 text-xs font-semibold text-white hover:bg-brand-hover transition-colors"
@@ -346,6 +408,30 @@ export function OrdersList({
                           <Truck className="h-3.5 w-3.5" />
                           {O.track}
                         </Link>
+                        ) : (
+                          order.status !== "Cancelled" && (
+                            <span
+                              title={canPayDeposit(order) ? O.trackingLockedDeposit : O.trackingLocked}
+                              className="flex h-9 items-center gap-1.5 rounded-[var(--radius-button)] bg-surface-secondary px-4 text-xs font-medium text-text-secondary"
+                            >
+                              <Clock className="h-3.5 w-3.5" />
+                              {O.awaitingPayment}
+                            </span>
+                          )
+                        )}
+                        {cancellable.includes(order.status) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCancelError(null);
+                              setConfirming(order);
+                            }}
+                            className="flex h-9 items-center gap-1.5 rounded-[var(--radius-button)] border border-border px-4 text-xs font-medium text-text-secondary hover:border-error/40 hover:text-error transition-colors"
+                          >
+                            <XCircle className="h-3.5 w-3.5" />
+                            {O.cancelOrder}
+                          </button>
+                        )}
                         <Link
                           href="/dashboard/messages"
                           className="flex h-9 items-center gap-1.5 rounded-[var(--radius-button)] border border-border px-4 text-xs font-medium text-text-primary hover:bg-surface-secondary transition-colors"
@@ -376,6 +462,46 @@ export function OrdersList({
             {O.browse}
           </ButtonLink>
         </Card>
+      )}
+
+      {confirming && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-navy/40 p-4"
+          onClick={() => !isCancelling && setConfirming(null)}
+        >
+          <Card
+            role="alertdialog"
+            aria-modal="true"
+            className="w-full max-w-sm p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-full bg-error/10 text-error">
+              <XCircle className="h-5 w-5" />
+            </div>
+            <h2 className="text-lg font-bold text-navy">{format(O.cancelTitle, { order: confirming.orderNumber })}</h2>
+            <p className="mt-2 text-sm text-text-secondary">
+              {hasPaid(confirming) ? O.cancelPaidBody : O.cancelBody}
+            </p>
+            {cancelError && <p role="alert" className="mt-3 rounded-[12px] bg-error/10 p-3 text-sm text-error">{cancelError}</p>}
+            <div className="mt-6 flex justify-end gap-2">
+              <button
+                onClick={() => setConfirming(null)}
+                disabled={isCancelling}
+                className="rounded-[var(--radius-sm)] px-4 py-2 text-sm font-medium text-text-secondary hover:bg-surface-secondary"
+              >
+                {O.keepOrder}
+              </button>
+              <button
+                onClick={() => confirmCancel(confirming)}
+                disabled={isCancelling}
+                className="flex items-center gap-2 rounded-[var(--radius-sm)] bg-error px-4 py-2 text-sm font-medium text-white hover:opacity-90 disabled:opacity-60"
+              >
+                {isCancelling && <Loader2 className="h-4 w-4 animate-spin" />}
+                {O.cancelOrder}
+              </button>
+            </div>
+          </Card>
+        </div>
       )}
     </div>
   );

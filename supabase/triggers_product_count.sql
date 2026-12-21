@@ -1,3 +1,6 @@
+-- Fixed: this file now matches the live trigger (only the categories of the
+-- changed product are recounted), like supabase/fix_product_count_trigger.sql.
+
 -- ============================================================================
 -- AfrikWholesaler — Product Count Triggers
 -- Auto-updates categories.product_count and sub_categories.product_count

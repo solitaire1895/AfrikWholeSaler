@@ -1,7 +1,25 @@
 "use server";
 
+import { after } from "next/server";
+import { sendChatMessageEmail } from "@/lib/email";
 import { rateLimit } from "@/lib/rate-limit";
 import { detectImage, detectVideo } from "@/lib/file-signature";
+import { slugify } from "@/lib/slug";
+import { cleanTranslations } from "@/lib/product-i18n";
+import { IMPORT_MAX_ROWS, type ImportRow } from "@/lib/product-import";
+
+/** URL-safe product slug, made unique ("men-hoodie", "men-hoodie-2"…). */
+async function uniqueProductSlug(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  wanted: string,
+  excludeId?: string
+): Promise<string> {
+  const base = slugify(wanted) || "product";
+  const { data } = await supabase.from("products").select("id, slug").like("slug", `${base}%`);
+  const taken = new Set((data ?? []).filter((p) => p.id !== excludeId).map((p) => p.slug as string));
+  if (!taken.has(base)) return base;
+  for (let n = 2; ; n++) if (!taken.has(`${base}-${n}`)) return `${base}-${n}`;
+}
 import { te } from "@/i18n/errors";
 import { createClient } from "@/lib/supabase/server";
 import { revalidatePath, revalidateTag } from "next/cache";
@@ -188,6 +206,19 @@ export async function sendMessage(input: {
     .update({ last_message_at: new Date().toISOString() })
     .eq("id", input.conversationId);
 
+  // Email whoever is away from the site, after the reply has been sent back.
+  if (!input.isInternalNote) {
+    after(() =>
+      sendChatMessageEmail({
+        conversationId: input.conversationId,
+        senderId: user.id,
+        senderType,
+        content: input.content,
+        hasAttachments: (input.attachments?.length ?? 0) > 0,
+      })
+    );
+  }
+
   // No revalidatePath: both inboxes are client pages kept live by realtime;
   // re-rendering them only re-ran the layout's auth/profile queries.
   return { success: true, data };
@@ -325,6 +356,7 @@ export async function createProduct(input: {
   importTaxRate?: number;
   deliveryDaysMin?: number;
   deliveryDaysMax?: number;
+  translations?: unknown;
 }): Promise<ActionResult> {
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
@@ -340,11 +372,12 @@ export async function createProduct(input: {
     return { success: false, error: await te("Only admins can create products.") };
   }
 
+  const slug = await uniqueProductSlug(supabase, input.slug || input.name);
   const { data, error } = await supabase
     .from("products")
     .insert({
       name: input.name,
-      slug: input.slug,
+      slug,
       description: input.description,
       category: input.category,
       category_slug: input.categorySlug,
@@ -359,6 +392,7 @@ export async function createProduct(input: {
       stock_status: input.stockStatus,
       stock_quantity: input.stockQuantity,
       video_url: input.videoUrl || null,
+      translations: cleanTranslations(input.translations),
       badges: input.badges,
       specs: input.specs,
       featured: input.featured,
@@ -379,6 +413,110 @@ export async function createProduct(input: {
   return { success: true, data };
 }
 
+/**
+ * Admin: creates products from a CSV import as drafts (hidden, no media).
+ * Categories are checked again here; rows that fail are reported by line.
+ */
+export async function importProducts(
+  rows: ImportRow[]
+): Promise<ActionResult & { created?: number; failed?: { line: number; error: string }[] }> {
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return { success: false, error: await te("Unauthorized") };
+  const { data: profile } = await supabase.from("profiles").select("role").eq("id", user.id).single();
+  if (!profile || !["admin", "super_admin"].includes(profile.role)) {
+    return { success: false, error: await te("Only admins can create products.") };
+  }
+  if (!Array.isArray(rows) || rows.length === 0 || rows.length > IMPORT_MAX_ROWS) {
+    return { success: false, error: await te("The file must contain between 1 and 500 products.") };
+  }
+
+  const [{ data: cats }, { data: subs }] = await Promise.all([
+    supabase.from("categories").select("id, name, slug"),
+    supabase.from("sub_categories").select("id, name, slug, category_id"),
+  ]);
+  const catById = new Map((cats ?? []).map((c) => [c.id, c]));
+  const subById = new Map((subs ?? []).map((s) => [s.id, s]));
+
+  // Slugs: read the taken ones once (1000 per page, the API's limit),
+  // instead of one query per row.
+  const taken = new Set<string>();
+  for (let from = 0; from < 100_000; from += 1000) {
+    const { data: page, error: slugError } = await supabase.from("products").select("slug").order("slug").range(from, from + 999);
+    if (slugError) return { success: false, error: slugError.message };
+    for (const p of page ?? []) taken.add(p.slug as string);
+    if (!page || page.length < 1000) break;
+  }
+  const nextSlug = (wanted: string) => {
+    const base = slugify(wanted) || "product";
+    let slug = base;
+    for (let n = 2; taken.has(slug); n++) slug = `${base}-${n}`;
+    taken.add(slug);
+    return slug;
+  };
+
+  const failed: { line: number; error: string }[] = [];
+  const ready: { line: number; record: Record<string, unknown> }[] = [];
+  for (const row of rows) {
+    const cat = catById.get(row.categoryId);
+    const sub = row.subCategoryId ? subById.get(row.subCategoryId) : null;
+    const name = String(row.name ?? "").trim().slice(0, 200);
+    const tiers = Array.isArray(row.priceTiers) ? row.priceTiers.slice(0, 10) : [];
+    if (!name || !cat || (row.subCategoryId && (!sub || sub.category_id !== cat.id)) || tiers.length === 0) {
+      failed.push({ line: row.line, error: await te("Invalid category or price on this row.") });
+      continue;
+    }
+    ready.push({ line: row.line, record: {
+      name,
+      slug: nextSlug(name),
+      description: String(row.description ?? "").slice(0, 5000),
+      category: cat.name,
+      category_slug: cat.slug,
+      category_id: cat.id,
+      sub_category: sub?.name ?? null,
+      sub_category_slug: sub?.slug ?? null,
+      sub_category_id: sub?.id ?? null,
+      origin_country: String(row.originCountry || "China").slice(0, 100),
+      images: [],
+      moq: Math.max(1, Math.floor(Number(row.moq) || 1)),
+      price_tiers: tiers.map((t) => ({
+        minQuantity: Math.max(1, Math.floor(Number(t.minQuantity) || 1)),
+        maxQuantity: t.maxQuantity == null ? null : Math.floor(Number(t.maxQuantity)),
+        price: Math.max(0, Number(t.price) || 0),
+        currency: "USD",
+      })),
+      stock_status: ["In Stock", "Low Stock", "Out of Stock", "Pre-Order"].includes(row.stockStatus) ? row.stockStatus : "In Stock",
+      stock_quantity: Math.max(0, Math.floor(Number(row.stockQuantity) || 0)),
+      badges: [],
+      specs: [],
+      featured: row.featured === true,
+      delivery_days_min: row.deliveryDaysMin || null,
+      delivery_days_max: row.deliveryDaysMax || null,
+      is_active: false, // published when the first photo is added
+    } });
+  }
+
+  // Saved 100 rows per request (one write instead of 100). If a batch is
+  // refused, its rows are retried one by one so each error keeps its line.
+  let created = 0;
+  for (let i = 0; i < ready.length; i += 100) {
+    const chunk = ready.slice(i, i + 100);
+    const { error } = await supabase.from("products").insert(chunk.map((c) => c.record));
+    if (!error) {
+      created += chunk.length;
+      continue;
+    }
+    for (const c of chunk) {
+      const { error: rowError } = await supabase.from("products").insert(c.record);
+      if (rowError) failed.push({ line: c.line, error: rowError.message });
+      else created++;
+    }
+  }
+
+  revalidatePath("/admin/products");
+  return { success: true, created, failed };
+}
+
 export async function updateProduct(productId: string, input: Record<string, unknown>): Promise<ActionResult> {
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();
@@ -397,8 +535,9 @@ export async function updateProduct(productId: string, input: Record<string, unk
   // Map camelCase input keys to snake_case DB columns
   const updateData: Record<string, unknown> = {};
   if (input.name !== undefined) updateData.name = input.name;
-  if (input.slug !== undefined) updateData.slug = input.slug;
+  if (input.slug !== undefined) updateData.slug = await uniqueProductSlug(supabase, String(input.slug || input.name || ""), productId);
   if (input.description !== undefined) updateData.description = input.description;
+  if (input.translations !== undefined) updateData.translations = cleanTranslations(input.translations);
   if (input.category !== undefined) updateData.category = input.category;
   if (input.categorySlug !== undefined) updateData.category_slug = input.categorySlug;
   if (input.categoryId !== undefined) updateData.category_id = input.categoryId;
@@ -407,6 +546,8 @@ export async function updateProduct(productId: string, input: Record<string, unk
   if (input.subCategoryId !== undefined) updateData.sub_category_id = input.subCategoryId;
   if (input.originCountry !== undefined) updateData.origin_country = input.originCountry;
   if (input.images !== undefined) updateData.images = input.images;
+  // An imported draft goes live as soon as it has a photo.
+  if (Array.isArray(input.images) && input.images.length > 0 && input.publish === true) updateData.is_active = true;
   if (input.videoUrl !== undefined) updateData.video_url = input.videoUrl;
   if (input.moq !== undefined) updateData.moq = input.moq;
   if (input.priceTiers !== undefined) updateData.price_tiers = input.priceTiers;
@@ -449,6 +590,10 @@ export async function deleteProduct(productId: string): Promise<ActionResult> {
   if (!profile || !["admin", "super_admin"].includes(profile.role)) {
     return { success: false, error: await te("Only admins can delete products.") };
   }
+
+  // A CSV draft (never published, no photos) is removed for good; published
+  // products are only hidden so past orders keep their link.
+  await supabase.from("products").delete().eq("id", productId).eq("is_active", false).eq("images", "[]");
 
   const { error } = await supabase
     .from("products")
@@ -1431,5 +1576,57 @@ export async function deleteProductImage(filePath: string): Promise<ActionResult
 
   if (error) return { success: false, error: error.message };
 
+  return { success: true };
+}
+
+export type BulkProductAction =
+  | { kind: "feature"; value: boolean }
+  | { kind: "stock"; value: "In Stock" | "Low Stock" | "Out of Stock" | "Pre-Order" }
+  | { kind: "category"; categoryId: string }
+  | { kind: "hide" };
+
+/** Admin: applies one action to many products at once. */
+export async function bulkUpdateProducts(productIds: string[], action: BulkProductAction): Promise<ActionResult> {
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return { success: false, error: await te("Unauthorized") };
+
+  const { data: profile } = await supabase.from("profiles").select("role").eq("id", user.id).single();
+  if (!profile || !["admin", "super_admin"].includes(profile.role)) {
+    return { success: false, error: await te("Only admins can update products.") };
+  }
+
+  const ids = [...new Set(productIds)].filter((id) => /^[0-9a-f-]{36}$/i.test(id)).slice(0, 500);
+  if (ids.length === 0) return { success: true };
+
+  let update: Record<string, unknown>;
+  switch (action.kind) {
+    case "feature":
+      update = { featured: Boolean(action.value) };
+      break;
+    case "stock":
+      if (!["In Stock", "Low Stock", "Out of Stock", "Pre-Order"].includes(action.value)) return { success: false, error: "Invalid stock status" };
+      update = { stock_status: action.value };
+      break;
+    case "category": {
+      const { data: cat } = await supabase.from("categories").select("id, name, slug").eq("id", action.categoryId).maybeSingle();
+      if (!cat) return { success: false, error: "Unknown category" };
+      // Sub-categories belong to the old category: cleared.
+      update = { category_id: cat.id, category: cat.name, category_slug: cat.slug, sub_category: null, sub_category_slug: null, sub_category_id: null };
+      break;
+    }
+    case "hide":
+      update = { is_active: false };
+      break;
+    default:
+      return { success: false, error: "Unknown action" };
+  }
+
+  const { error } = await supabase.from("products").update(update).in("id", ids);
+  if (error) return { success: false, error: error.message };
+
+  revalidatePath("/admin/products");
+  revalidatePath("/products");
+  revalidateTag(CATALOG_TAG, { expire: 0 });
   return { success: true };
 }

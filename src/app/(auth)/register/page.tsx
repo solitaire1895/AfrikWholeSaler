@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
+import { returnTo, clearReturnTo } from "@/lib/return-to";
 import {
   User,
   Mail,
@@ -22,6 +23,7 @@ import {
   PasswordStrength,
 } from "@/components/ui/auth-helpers";
 import { createClient } from "@/lib/supabase/client";
+import { TermsDialog, TERMS_VERSION } from "@/components/legal/terms-dialog";
 import { useI18n } from "@/i18n/client";
 import { intlLocale } from "@/i18n/config";
 import { authErrorMessage } from "@/i18n/auth-errors";
@@ -61,6 +63,7 @@ export default function RegisterPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
   const [agreeToTerms, setAgreeToTerms] = useState(false);
+  const [termsDialog, setTermsDialog] = useState<"terms" | "privacy" | null>(null);
   const [loading, setLoading] = useState(false);
   const [formData, setFormData] = useState({
     firstName: "",
@@ -102,12 +105,17 @@ export default function RegisterPage() {
           email: formData.email,
           password: formData.password,
           options: {
+            // The confirmation email link also brings them back to the shared product.
+            emailRedirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(returnTo())}`,
             data: {
               first_name: formData.firstName,
               last_name: formData.lastName,
               company: formData.company,
               phone: formData.phone,
               country: formData.country,
+              // Proof of consent: which terms were accepted, and when.
+              terms_accepted_at: new Date().toISOString(),
+              terms_version: TERMS_VERSION,
             },
           },
         });
@@ -118,7 +126,9 @@ export default function RegisterPage() {
           // If email confirmation is required, show a message.
           // If not, redirect to dashboard.
           if (data.session) {
-            router.push("/products");
+            const target = returnTo();
+            clearReturnTo();
+            router.push(target);
             router.refresh();
           } else {
             // Email confirmation required — redirect to login with notice
@@ -307,20 +317,48 @@ export default function RegisterPage() {
           <Checkbox
             id="terms"
             checked={agreeToTerms}
-            onChange={setAgreeToTerms}
+            // Ticking the box first shows the documents; they are accepted from there.
+            onChange={(checked) => (checked ? setTermsDialog("terms") : setAgreeToTerms(false))}
             label={
               <>
                 {R.agreeBefore}{" "}
-                <Link href="/terms" className="font-medium text-brand hover:text-brand-hover">
+                <Link
+                  href="/terms"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setTermsDialog("terms");
+                  }}
+                  className="font-medium text-brand hover:text-brand-hover"
+                >
                   {R.terms}
                 </Link>{" "}
                 {R.agreeAnd}{" "}
-                <Link href="/privacy" className="font-medium text-brand hover:text-brand-hover">
+                <Link
+                  href="/privacy"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setTermsDialog("privacy");
+                  }}
+                  className="font-medium text-brand hover:text-brand-hover"
+                >
                   {R.privacy}
                 </Link>
               </>
             }
           />
+          {termsDialog && (
+            <TermsDialog
+              initial={termsDialog}
+              onClose={() => setTermsDialog(null)}
+              onAccept={() => {
+                setAgreeToTerms(true);
+                setTermsDialog(null);
+                setErrors((prev) => ({ ...prev, terms: "" }));
+              }}
+            />
+          )}
           {errors.terms && (
             <p className="mt-1.5 text-xs text-error font-medium ml-7">
               {errors.terms}
