@@ -24,6 +24,11 @@ export function loadEmbedder(): Promise<Embedder> {
     env.allowRemoteModels = false;
     env.allowLocalModels = true;
     env.localModelPath = "/models/";
+    // The engine too (public/ort/, copied at build time): by default it comes
+    // from cdn.jsdelivr.net, and its 27 MB "asyncify" build. The plain 14 MB
+    // build is all the CPU (wasm) device needs.
+    const wasm = (env.backends.onnx as { wasm?: { wasmPaths?: unknown } } | undefined)?.wasm;
+    if (wasm) wasm.wasmPaths = { mjs: "/ort/ort-wasm-simd-threaded.mjs", wasm: "/ort/ort-wasm-simd-threaded.wasm" };
     const [processor, model] = await Promise.all([
       AutoProcessor.from_pretrained(MODEL_ID),
       CLIPVisionModelWithProjection.from_pretrained(MODEL_ID, { dtype: "fp16" }),
@@ -42,6 +47,34 @@ export function loadEmbedder(): Promise<Embedder> {
   return loading;
 }
 
+/** CLIP reads 224 px images: a bigger photo only costs decoding time. */
+const MAX_SIDE = 384;
+
+/**
+ * Shrinks a photo to MAX_SIDE (a 4 MB phone photo becomes ~25 KB).
+ * Shop photos and search photos go through the same step, so both sides
+ * of a comparison are prepared alike.
+ */
+export async function shrinkImage(image: Blob): Promise<Blob> {
+  try {
+    const bitmap = await createImageBitmap(image, { imageOrientation: "from-image" });
+    const scale = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    const ctx = canvas.getContext("2d")!;
+    ctx.fillStyle = "#fff"; // transparent PNGs: white, like on the shop's pages
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/jpeg", 0.85));
+    return blob ?? image;
+  } catch {
+    return image; // a format the browser can't decode here: let the model try
+  }
+}
+
 export async function embedBlob(image: Blob) {
-  return (await loadEmbedder())(image);
+  const [embed, small] = await Promise.all([loadEmbedder(), shrinkImage(image)]);
+  return embed(small);
 }

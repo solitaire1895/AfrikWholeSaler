@@ -47,3 +47,6 @@ next-env.d.ts
 
 # Sentry build plugin
 .env.sentry-build-plugin
+
+# onnxruntime-web engine, copied from node_modules at build time (scripts/copy-ort.mjs)
+/public/ort/
