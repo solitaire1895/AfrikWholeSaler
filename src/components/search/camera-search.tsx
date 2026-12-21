@@ -24,27 +24,7 @@ type Result = {
 
 type ErrorCode = "not_image" | "too_large" | "rate_limited" | "unavailable" | "generic";
 
-/** CLIP reads 224 px images: sending more only costs upload time on mobile data. */
-const MAX_SIDE = 384;
-
-/** Shrinks the photo in the browser (a 4 MB phone photo becomes ~25 KB) before upload. */
-async function shrink(file: File): Promise<Blob> {
-  try {
-    const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
-    const scale = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height));
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.round(bitmap.width * scale);
-    canvas.height = Math.round(bitmap.height * scale);
-    canvas.getContext("2d")!.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-    bitmap.close();
-    const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/jpeg", 0.85));
-    return blob ?? file;
-  } catch {
-    return file; // format the browser can't decode: let the server try
-  }
-}
-
-/** Starts downloading the photo model (≈12 MB, cached afterwards) before the first photo. */
+/** Starts downloading the photo model (≈23 MB, cached afterwards) before the first photo. */
 function warmUp() {
   loadEmbedder().catch(() => {});
 }
@@ -113,7 +93,7 @@ function CameraSearchDialog({ onClose }: { onClose: () => void }) {
     setState("searching");
     try {
       // The photo never leaves the device: only its 512-number description does.
-      const embedding = await embedBlob(await shrink(file));
+      const embedding = await embedBlob(file);
       const res = await fetch("/api/search/image", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
