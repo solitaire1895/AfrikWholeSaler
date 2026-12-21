@@ -37,6 +37,12 @@ const nextConfig: NextConfig = {
     }
     return config;
   },
+  // That code only runs in the browser, but the server build still traces it
+  // into every page (onnxruntime-node alone is ~550MB), which breaks
+  // Vercel's 250MB function limit and bloats the Hostinger deploy.
+  outputFileTracingExcludes: {
+    "*": ["node_modules/onnxruntime-node/**", "node_modules/@huggingface/transformers/**"],
+  },
   async headers() {
     return [{ source: "/:path*", headers: securityHeaders }];
   },
