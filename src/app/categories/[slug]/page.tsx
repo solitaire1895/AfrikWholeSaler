@@ -5,8 +5,8 @@ import {
   getCategoryBySlug,
   getCategories,
   getSubCategoriesByCategory,
-  getProductsByCategory,
-  toCard,
+  listProducts,
+  parseListQuery,
 } from "@/lib/queries";
 import { CategoryBrowser, CategoryNotFound } from "@/components/categories/category-browser";
 
@@ -30,9 +30,10 @@ export default async function CategoryPage({
     return <CategoryNotFound />;
   }
 
-  const [subCategories, products, allCategories] = await Promise.all([
+  const [subCategories, initial, allCategories] = await Promise.all([
     getSubCategoriesByCategory(slug),
-    getProductsByCategory(slug),
+    // The first 48 products; "Show more" fetches the rest from /api/products.
+    listProducts({ ...parseListQuery(() => null), category: slug }),
     getCategories(),
   ]);
 
@@ -40,7 +41,7 @@ export default async function CategoryPage({
     <CategoryBrowser
       category={category}
       subCategories={subCategories}
-      products={products.map(toCard)}
+      initial={initial}
       allCategories={allCategories}
     />
   );

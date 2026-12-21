@@ -3,8 +3,9 @@
 import { NotFoundChat } from "@/components/search/not-found-chat";
 import Image from "next/image";
 import Link from "next/link";
+import { useState } from "react";
 import { usePathname } from "next/navigation";
-import { ChevronRight, Package, ArrowRight } from "lucide-react";
+import { ChevronRight, Package, ArrowRight, Loader2 } from "lucide-react";
 import { Navbar } from "@/components/layout/navbar";
 import { Footer } from "@/components/layout/footer";
 import { ProductCard } from "@/components/product/product-card";
@@ -17,44 +18,55 @@ export function CategoryBrowser({
   category,
   subCategories,
   subCategory,
-  products,
+  initial,
   allCategories,
 }: {
   category: Category;
   subCategories: SubCategory[];
-  /** Set on /categories/<category>/<sub>: `products` then holds only that sub-category. */
+  /** Set on /categories/<category>/<sub>. */
   subCategory?: SubCategory | null;
-  products: Product[];
+  /** The first 48 products of this (sub-)category and how many there are in all. */
+  initial: { items: Product[]; total: number };
   allCategories: Category[];
 }) {
-  const { t, format } = useI18n();
+  const { t, format, locale } = useI18n();
   const C = t.catalog.category;
   const name = categoryName(t, category.slug, category.name);
 
-  // Each sub-category has its own page (/categories/<category>/<sub>), so the
-  // buttons are real links search engines can follow. The selection comes from
-  // the address; with the whole category already loaded, a click only changes
-  // the address (no server round trip) and filters here, as instantly as before.
+  // Each sub-category has its own page (/categories/<category>/<sub>): the
+  // buttons are real links, and each page arrives with its first 48 products.
   const pathname = usePathname() ?? "";
   const base = `/categories/${category.slug}`;
   const at = pathname.indexOf(base);
   const prefix = at > 0 ? pathname.slice(0, at) : ""; // "/en" for English, "" for French
-  const fromUrl = at >= 0 ? decodeURIComponent(pathname.slice(at + base.length).split("/")[1] ?? "") : "";
-  const selected = subCategories.find((s) => s.slug === fromUrl) ?? subCategory ?? null;
+  const selected = subCategory ?? null;
   const selectedSubCategory = selected?.slug ?? "all";
   const subHref = (slug?: string) => `${prefix}${base}${slug ? `/${encodeURIComponent(slug)}` : ""}`;
-  const onSubClick = (e: React.MouseEvent<HTMLAnchorElement>, href: string) => {
-    if (subCategory || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return; // normal navigation
-    e.preventDefault();
-    window.history.pushState(null, "", href);
-  };
-  const selectedName = selected ? subCategoryName(t, selected.slug, selected.name) : null;
 
-  const categoryProducts = products.filter((p) => {
-    if (p.categorySlug !== category.slug) return false;
-    if (selectedSubCategory !== "all" && p.subCategorySlug !== selectedSubCategory) return false;
-    return true;
-  });
+  // "Show more": the next 48 from /api/products.
+  // Kept with the list it extends: a new list from the server starts again at 48.
+  const [extra, setExtra] = useState<{ list: typeof initial; items: Product[] }>({ list: initial, items: [] });
+  const more = extra.list === initial ? extra.items : [];
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState(false);
+  const categoryProducts = [...initial.items, ...more];
+  async function showMore() {
+    setLoadingMore(true);
+    setMoreError(false);
+    try {
+      const params = new URLSearchParams({ category: category.slug, offset: String(categoryProducts.length), lang: locale });
+      if (selected) params.set("sub", selected.slug);
+      const res = await fetch(`/api/products?${params}`);
+      if (!res.ok) throw new Error(String(res.status));
+      const json = (await res.json()) as { items: Product[] };
+      setExtra({ list: initial, items: [...more, ...json.items] });
+    } catch {
+      setMoreError(true);
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+  const selectedName = selected ? subCategoryName(t, selected.slug, selected.name) : null;
 
   return (
     <>
@@ -74,7 +86,7 @@ export function CategoryBrowser({
               <ChevronRight className="h-3.5 w-3.5" />
               {selectedName ? (
                 <>
-                  <Link href={subHref()} onClick={(e) => onSubClick(e, subHref())} className="hover:text-brand">
+                  <Link href={subHref()} className="hover:text-brand">
                     {name}
                   </Link>
                   <ChevronRight className="h-3.5 w-3.5" />
@@ -130,7 +142,7 @@ export function CategoryBrowser({
                 <span className="text-sm font-semibold text-navy mr-2">{C.subCategories}</span>
                 <Link
                   href={subHref()}
-                  onClick={(e) => onSubClick(e, subHref())}
+                 
                   aria-current={selectedSubCategory === "all" ? "page" : undefined}
                   className={cn(
                     "rounded-full px-3 py-1.5 text-xs font-medium transition-colors",
@@ -145,7 +157,6 @@ export function CategoryBrowser({
                   <Link
                     key={subCat.id}
                     href={subHref(subCat.slug)}
-                    onClick={(e) => onSubClick(e, subHref(subCat.slug))}
                     aria-current={selectedSubCategory === subCat.slug ? "page" : undefined}
                     className={cn(
                       "rounded-full px-3 py-1.5 text-xs font-medium transition-colors",
@@ -169,7 +180,7 @@ export function CategoryBrowser({
             <>
               <div className="flex items-center justify-between mb-6">
                 <p className="text-sm text-text-secondary">
-                  {categoryProducts.length === 1 ? C.showingOne : format(C.showing, { n: categoryProducts.length })}
+                  {initial.total === 1 ? C.showingOne : format(C.showing, { n: initial.total })}
                 </p>
                 <Link
                   href="/products"
@@ -184,6 +195,19 @@ export function CategoryBrowser({
                   <ProductCard key={product.id} product={product} />
                 ))}
               </div>
+              {initial.total > categoryProducts.length && (
+                <div className="flex flex-col items-center gap-2 pt-6">
+                  <button
+                    onClick={showMore}
+                    disabled={loadingMore}
+                    className="flex h-11 items-center gap-2 rounded-full border border-border bg-surface px-6 text-sm font-semibold text-navy transition-colors hover:bg-surface-secondary disabled:opacity-60"
+                  >
+                    {loadingMore && <Loader2 className="h-4 w-4 animate-spin" />}
+                    {format(t.catalog.list.showMore, { n: initial.total - categoryProducts.length })}
+                  </button>
+                  {moreError && <p role="alert" className="text-sm text-error">{t.admin.common.failed}</p>}
+                </div>
+              )}
             </>
           ) : (
             <NotFoundChat className="my-12" />

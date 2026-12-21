@@ -5,8 +5,8 @@ import {
   getCategoryBySlug,
   getCategories,
   getSubCategoriesByCategory,
-  getProductsBySubCategory,
-  toCard,
+  listProducts,
+  parseListQuery,
 } from "@/lib/queries";
 import { CategoryBrowser, CategoryNotFound } from "@/components/categories/category-browser";
 
@@ -45,14 +45,17 @@ export default async function SubCategoryPage({ params }: { params: Params }) {
   const { category, subCategories, subCategory } = await load(slug, sub);
   if (!category || !subCategory) return <CategoryNotFound />;
 
-  const [products, allCategories] = await Promise.all([getProductsBySubCategory(sub), getCategories()]);
+  const [initial, allCategories] = await Promise.all([
+    listProducts({ ...parseListQuery(() => null), category: slug, sub }),
+    getCategories(),
+  ]);
 
   return (
     <CategoryBrowser
       category={category}
       subCategories={subCategories}
       subCategory={subCategory}
-      products={products.map(toCard)}
+      initial={initial}
       allCategories={allCategories}
     />
   );
