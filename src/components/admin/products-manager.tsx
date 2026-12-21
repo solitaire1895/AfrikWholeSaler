@@ -2,6 +2,7 @@
 
 import { useState, useTransition, useRef, useCallback, useEffect } from "react";
 import Image from "next/image";
+import { useRouter } from "next/navigation";
 import {
   Package,
   Plus,
@@ -16,29 +17,40 @@ import {
   Link as LinkIcon,
   Video,
   Trash,
+  FileSpreadsheet,
+  ImagePlus,
 } from "lucide-react";
+import { ProductImport } from "@/components/admin/product-import";
+import { PhotoIndexButton, TranslationFields, indexPendingPhotos, readTranslations } from "@/components/admin/product-translations";
 import { Card } from "@/components/ui/card";
 import { formatPrice, cn } from "@/lib/utils";
 import { useCurrency } from "@/lib/currency-context";
+import { PriceCalculator } from "@/components/admin/price-calculator";
 import {
   createProduct,
   updateProduct,
   deleteProduct,
   deleteProductVideo,
+  bulkUpdateProducts,
+  type BulkProductAction,
 } from "@/app/actions/crud";
 import type { Product, Category, SubCategory, PriceTier } from "@/types";
 import { uploadProductImage, uploadProductVideoFile, type MediaResult } from "@/lib/product-media";
+import { slugify } from "@/lib/slug";
 import { useI18n } from "@/i18n/client";
 import { categoryName, subCategoryName } from "@/i18n/names";
 
 interface ProductsManagerProps {
   products: Product[];
+  /** Imported from CSV, waiting for photos (hidden from the shop). */
+  drafts?: Product[];
   categories: Category[];
   subCategories: SubCategory[];
 }
 
 export function ProductsManager({
   products: initialProducts,
+  drafts = [],
   categories,
   subCategories,
 }: ProductsManagerProps) {
@@ -46,6 +58,14 @@ export function ProductsManager({
   const { t, format } = useI18n();
   const P = t.adminCatalog.products;
   const C = t.admin.common;
+  const router = useRouter();
+  const [confirmingDelete, setConfirmingDelete] = useState<Product | null>(null);
+  const [showImport, setShowImport] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkChoice, setBulkChoice] = useState("");
+  const B = t.ops.bulk;
+  const [notice, setNotice] = useState<string | null>(null);
+  const isDraft = (p: Product | null) => !!p && drafts.some((d) => d.id === p.id);
   const stock = t.catalog.stock as Record<string, string>;
   const [products, setProducts] = useState(initialProducts);
   const [search, setSearch] = useState("");
@@ -68,6 +88,7 @@ export function ProductsManager({
   const [isUploading, setIsUploading] = useState(false);
   const [manualUrl, setManualUrl] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const formErrorRef = useRef<HTMLDivElement>(null);
 
   // Video management state
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
@@ -139,12 +160,64 @@ export function ProductsManager({
     setSelectedSubCategorySlug("");
   }
 
+  const toggleSelected = (id: string) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+
+  /** "feature:1", "stock:Low Stock", "category:<id>", "hide" → the server action. */
+  function applyBulk() {
+    const ids = [...selected];
+    if (!bulkChoice || ids.length === 0) return;
+    const [kind, ...rest] = bulkChoice.split(":");
+    const value = rest.join(":");
+    const action: BulkProductAction =
+      kind === "feature"
+        ? { kind: "feature", value: value === "1" }
+        : kind === "stock"
+          ? { kind: "stock", value: value as Product["stockStatus"] }
+          : kind === "category"
+            ? { kind: "category", categoryId: value }
+            : { kind: "hide" };
+    if (action.kind === "hide" && !window.confirm(format(B.confirmHide, { n: ids.length }))) return;
+    startTransition(async () => {
+      const result = await bulkUpdateProducts(ids, action);
+      if (!result.success) {
+        setError(result.error || C.failed);
+        return;
+      }
+      const cat = action.kind === "category" ? categories.find((c) => c.id === action.categoryId) : null;
+      setProducts((prev) =>
+        action.kind === "hide"
+          ? prev.filter((p) => !selected.has(p.id))
+          : prev.map((p) =>
+              !selected.has(p.id)
+                ? p
+                : action.kind === "feature"
+                  ? { ...p, featured: action.value }
+                  : action.kind === "stock"
+                    ? { ...p, stockStatus: action.value }
+                    : cat
+                      ? { ...p, category: cat.name, categorySlug: cat.slug, subCategory: null, subCategorySlug: null }
+                      : p
+            )
+      );
+      setNotice(format(B.done, { n: ids.length }));
+      setSelected(new Set());
+      setBulkChoice("");
+    });
+  }
+
   function handleDelete(productId: string) {
-    if (!confirm(P.confirmDelete)) return;
+    setConfirmingDelete(null);
     startTransition(async () => {
       const result = await deleteProduct(productId);
       if (result.success) {
         setProducts((prev) => prev.filter((p) => p.id !== productId));
+        if (drafts.some((d) => d.id === productId)) router.refresh();
       } else {
         setError(result.error || C.failed);
       }
@@ -286,8 +359,14 @@ export function ProductsManager({
     });
   }
 
+  function showFormError(message: string) {
+    setError(message);
+    requestAnimationFrame(() => formErrorRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" }));
+  }
+
   function handleSubmit(formData: FormData) {
     startTransition(async () => {
+     try {
       const categoryName = formData.get("category") as string;
       const categoryObj = categories.find((c) => c.name === categoryName);
       const subCategorySlug = formData.get("subCategorySlug") as string;
@@ -304,8 +383,9 @@ export function ProductsManager({
 
       const input = {
         name: formData.get("name") as string,
-        slug: formData.get("slug") as string || (formData.get("name") as string).toLowerCase().replace(/\s+/g, "-"),
+        slug: slugify((formData.get("slug") as string) || (formData.get("name") as string)),
         description: formData.get("description") as string,
+        translations: readTranslations(formData),
         category: categoryName,
         categorySlug: categoryObj?.slug || "",
         categoryId: categoryObj?.id,
@@ -325,7 +405,16 @@ export function ProductsManager({
       };
 
       if (editingProduct) {
-        const result = await updateProduct(editingProduct.id, input);
+        const wasDraft = isDraft(editingProduct);
+        const result = await updateProduct(editingProduct.id, { ...input, publish: wasDraft });
+        // Camera search: index the new photo from this browser, in the background.
+        if (result.success) indexPendingPhotos().catch(() => {});
+        if (result.success && wasDraft) {
+          // Leaves the "needs media" list (and goes live once it has a photo).
+          closeForm();
+          router.refresh();
+          return;
+        }
         if (result.success) {
           // Update local state immediately
           setProducts((prev) =>
@@ -336,6 +425,7 @@ export function ProductsManager({
                     name: input.name,
                     slug: input.slug,
                     description: input.description,
+                    translations: input.translations,
                     category: input.category,
                     categorySlug: input.categorySlug,
                     subCategory: input.subCategory,
@@ -354,18 +444,26 @@ export function ProductsManager({
           setShowForm(false);
           setEditingProduct(null);
         } else {
-          setError(result.error || C.failed);
+          showFormError(format(P.saveFailed, { error: result.error || C.failed }));
         }
       } else {
         const result = await createProduct(input);
+        // Camera search: index the new photo from this browser, in the background.
+        if (result.success) indexPendingPhotos().catch(() => {});
         if (result.success) {
-          // The server action returns the created product; reload to get fresh data
-          setShowForm(false);
-          window.location.reload();
+          // Fetch the fresh list from the server without reloading the page.
+          closeForm();
+          router.refresh();
         } else {
-          setError(result.error || C.failed);
+          showFormError(format(P.saveFailed, { error: result.error || C.failed }));
         }
       }
+     } catch (err) {
+      // The request itself failed (network, or the page is older than the
+      // last deploy: "Failed to find Server Action"). Entries stay in the form.
+      const message = err instanceof Error ? err.message : String(err);
+      showFormError(/server action|failed to fetch|unexpected response/i.test(message) ? P.reloadNeeded : format(P.saveFailed, { error: message }));
+     }
     });
   }
 
@@ -378,7 +476,15 @@ export function ProductsManager({
             {P.lead}
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          <PhotoIndexButton />
+          <button
+            onClick={() => setShowImport(true)}
+            className="flex h-10 items-center gap-2 rounded-[var(--radius-button)] border border-border px-4 text-sm font-semibold text-navy hover:bg-surface-secondary transition-colors"
+          >
+            <FileSpreadsheet className="h-4 w-4" />
+            {P.importCsv}
+          </button>
           <button
             onClick={openAddForm}
             className="flex h-10 items-center gap-2 rounded-[var(--radius-button)] bg-brand px-4 text-sm font-semibold text-white hover:bg-brand-hover transition-colors"
@@ -388,6 +494,59 @@ export function ProductsManager({
           </button>
         </div>
       </div>
+
+      {notice && (
+        <div role="status" className="flex items-center justify-between rounded-[var(--radius-sm)] border border-success/20 bg-success/10 px-4 py-3 text-sm text-navy">
+          <span>{notice}</span>
+          <button onClick={() => setNotice(null)} aria-label={C.dismiss} className="text-text-secondary hover:text-navy">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {drafts.length > 0 && (
+        <Card className="p-4">
+          <h2 className="text-sm font-semibold text-navy">{format(P.needsMediaTitle, { count: drafts.length })}</h2>
+          <p className="mt-0.5 text-xs text-text-secondary">{P.needsMediaLead}</p>
+          <ul className="mt-3 max-h-72 divide-y divide-border overflow-y-auto">
+            {drafts.map((d) => (
+              <li key={d.id} className="flex items-center justify-between gap-3 py-2">
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-medium text-text-primary">{d.name}</p>
+                  <p className="text-xs text-text-secondary">{categoryName(t, d.categorySlug, d.category)}</p>
+                </div>
+                <div className="flex shrink-0 gap-1">
+                  <button
+                    onClick={() => openEditForm(d)}
+                    className="flex h-8 items-center gap-1.5 rounded-[var(--radius-sm)] bg-brand px-3 text-xs font-semibold text-white hover:bg-brand-hover"
+                  >
+                    <ImagePlus className="h-3.5 w-3.5" /> {P.addMedia}
+                  </button>
+                  <button
+                    onClick={() => setConfirmingDelete(d)}
+                    aria-label={C.delete}
+                    className="flex h-8 w-8 items-center justify-center rounded-[var(--radius-sm)] text-text-secondary hover:bg-surface-secondary hover:text-error"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
+
+      {showImport && (
+        <ProductImport
+          categories={categories}
+          subCategories={subCategories}
+          onClose={() => setShowImport(false)}
+          onImported={(count) => {
+            if (count > 0) setNotice(format(P.imported, { count }));
+            router.refresh();
+          }}
+        />
+      )}
 
       {error && (
         <div className="flex items-center justify-between rounded-[var(--radius-sm)] border border-error/20 bg-error/10 px-4 py-3 text-sm text-error">
@@ -421,11 +580,53 @@ export function ProductsManager({
         </select>
       </div>
 
+      {selected.size > 0 && (
+        <div className="sticky top-16 z-20 flex flex-wrap items-center gap-2 rounded-[var(--radius-lg)] border border-brand/30 bg-brand-light/60 px-4 py-3 backdrop-blur">
+          <span className="text-sm font-semibold text-navy">{format(B.selected, { n: selected.size })}</span>
+          <select
+            value={bulkChoice}
+            onChange={(e) => setBulkChoice(e.target.value)}
+            aria-label={B.action}
+            className="h-9 min-w-0 flex-1 rounded-[var(--radius-input)] border border-border bg-surface px-3 text-sm sm:flex-none"
+          >
+            <option value="">{B.action}</option>
+            <option value="feature:1">{B.feature}</option>
+            <option value="feature:0">{B.unfeature}</option>
+            {(["In Stock", "Low Stock", "Out of Stock", "Pre-Order"] as const).map((st) => (
+              <option key={st} value={`stock:${st}`}>{format(B.stockTo, { status: stock[st] ?? st })}</option>
+            ))}
+            {categories.map((c) => (
+              <option key={c.id} value={`category:${c.id}`}>{format(B.moveTo, { category: categoryName(t, c.slug, c.name) })}</option>
+            ))}
+            <option value="hide">{B.hide}</option>
+          </select>
+          <button
+            onClick={applyBulk}
+            disabled={!bulkChoice || isPending}
+            className="h-9 rounded-[var(--radius-button)] bg-brand px-4 text-sm font-semibold text-white hover:bg-brand-hover disabled:opacity-50"
+          >
+            {B.apply}
+          </button>
+          <button onClick={() => setSelected(new Set())} className="ml-auto text-sm font-medium text-text-secondary hover:text-navy">
+            {B.clear}
+          </button>
+        </div>
+      )}
+
       <Card className="overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full">
             <thead>
               <tr className="border-b border-border bg-surface-secondary/50">
+                <th className="w-10 pl-4 py-3">
+                  <input
+                    type="checkbox"
+                    aria-label={B.selectAll}
+                    checked={filteredProducts.length > 0 && filteredProducts.every((p) => selected.has(p.id))}
+                    onChange={(e) => setSelected(e.target.checked ? new Set(filteredProducts.map((p) => p.id)) : new Set())}
+                    className="h-4 w-4 cursor-pointer accent-[var(--color-brand)]"
+                  />
+                </th>
                 <th className="text-left px-4 py-3 text-xs font-semibold text-text-secondary uppercase tracking-wide">{P.colProduct}</th>
                 <th className="text-left px-4 py-3 text-xs font-semibold text-text-secondary uppercase tracking-wide hidden sm:table-cell">{P.colCategory}</th>
                 <th className="text-left px-4 py-3 text-xs font-semibold text-text-secondary uppercase tracking-wide">{P.colPrice}</th>
@@ -437,7 +638,16 @@ export function ProductsManager({
             <tbody className="divide-y divide-border">
               {filteredProducts.length > 0 ? (
                 filteredProducts.map((product) => (
-                  <tr key={product.id} className="hover:bg-surface-secondary/30 transition-colors">
+                  <tr key={product.id} className={cn("hover:bg-surface-secondary/30 transition-colors", selected.has(product.id) && "bg-brand-light/30")}>
+                    <td className="w-10 pl-4 py-3">
+                      <input
+                        type="checkbox"
+                        aria-label={format(B.select, { name: product.name })}
+                        checked={selected.has(product.id)}
+                        onChange={() => toggleSelected(product.id)}
+                        className="h-4 w-4 cursor-pointer accent-[var(--color-brand)]"
+                      />
+                    </td>
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-3">
                         <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-[var(--radius-sm)] bg-surface-secondary">
@@ -494,7 +704,7 @@ export function ProductsManager({
                           <Edit2 className="h-3.5 w-3.5" />
                         </button>
                         <button
-                          onClick={() => handleDelete(product.id)}
+                          onClick={() => setConfirmingDelete(product)}
                           disabled={isPending}
                           aria-label={C.delete}
                           className="flex h-8 w-8 items-center justify-center rounded-[var(--radius-sm)] text-text-secondary hover:bg-surface-secondary hover:text-error disabled:opacity-50"
@@ -507,7 +717,7 @@ export function ProductsManager({
                 ))
               ) : (
                 <tr>
-                  <td colSpan={6} className="px-4 py-12 text-center">
+                  <td colSpan={7} className="px-4 py-12 text-center">
                     <Package className="h-10 w-10 text-text-disabled mx-auto mb-3" />
                     <p className="text-sm text-text-secondary">{P.none}</p>
                   </td>
@@ -517,6 +727,42 @@ export function ProductsManager({
           </table>
         </div>
       </Card>
+
+      {/* Delete confirmation */}
+      {confirmingDelete && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-navy/40 p-4"
+          onClick={() => setConfirmingDelete(null)}
+        >
+          <Card
+            role="alertdialog"
+            aria-modal="true"
+            className="w-full max-w-sm p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-full bg-error/10 text-error">
+              <Trash2 className="h-5 w-5" />
+            </div>
+            <h2 className="text-lg font-bold text-navy">{C.delete}</h2>
+            <p className="mt-1 text-sm font-medium text-text-primary">{confirmingDelete.name}</p>
+            <p className="mt-2 text-sm text-text-secondary">{P.confirmDelete}</p>
+            <div className="mt-6 flex justify-end gap-2">
+              <button
+                onClick={() => setConfirmingDelete(null)}
+                className="rounded-[var(--radius-sm)] px-4 py-2 text-sm font-medium text-text-secondary hover:bg-surface-secondary"
+              >
+                {C.cancel}
+              </button>
+              <button
+                onClick={() => handleDelete(confirmingDelete.id)}
+                className="rounded-[var(--radius-sm)] bg-error px-4 py-2 text-sm font-medium text-white hover:opacity-90"
+              >
+                {C.delete}
+              </button>
+            </div>
+          </Card>
+        </div>
+      )}
 
       {/* Product Form Modal */}
       {showForm && (
@@ -535,7 +781,25 @@ export function ProductsManager({
               </button>
             </div>
 
-            <form action={handleSubmit} className="space-y-4">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSubmit(new FormData(e.currentTarget));
+              }}
+              className="space-y-4"
+            >
+              {error && (
+                <div
+                  ref={formErrorRef}
+                  role="alert"
+                  className="flex items-start gap-2 rounded-[14px] border border-error/20 bg-error/10 px-4 py-3 text-sm text-error"
+                >
+                  <span className="flex-1">{error}</span>
+                  <button type="button" onClick={() => setError(null)} aria-label={C.dismiss} className="shrink-0 text-error/70 hover:text-error">
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-text-secondary mb-1.5">{P.name}</label>
@@ -569,6 +833,8 @@ export function ProductsManager({
                   className="w-full rounded-[var(--radius-input)] border border-border bg-surface px-4 py-2 text-sm focus:border-brand focus:outline-none"
                 />
               </div>
+
+              <TranslationFields product={editingProduct} />
 
               {/* Category & Sub-Category */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -886,6 +1152,10 @@ export function ProductsManager({
                     <Plus className="h-3 w-3" />
                     {P.addTier}
                   </button>
+                </div>
+
+                <div className="mb-2">
+                  <PriceCalculator tiers={priceTiers} onApply={(i, usd) => updatePriceTier(i, "price", usd)} />
                 </div>
 
                 <div className="space-y-2">

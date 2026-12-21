@@ -2,6 +2,9 @@ import { cache } from "react";
 import { unstable_cache } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { createPublicClient } from "@/lib/supabase/public";
+import { getLocale } from "@/i18n/server";
+import type { Locale } from "@/i18n/config";
+import { cleanTranslations, localizedText } from "@/lib/product-i18n";
 import type {
   Category,
   Conversation,
@@ -47,9 +50,11 @@ export interface ProductRow {
   rating: number;
   review_count: number;
   is_active: boolean;
+  translations?: unknown;
 }
 
-export function mapProduct(row: ProductRow): Product {
+/** `locale` swaps in that language's name/description; omit it for the default text (admin). */
+export function mapProduct(row: ProductRow, locale?: Locale): Product {
   const images = row.images && row.images.length > 0
     ? row.images
     : row.image_url
@@ -63,8 +68,7 @@ export function mapProduct(row: ProductRow): Product {
   return {
     id: row.id,
     slug: row.slug,
-    name: row.name,
-    description: row.description,
+    ...localizedText(row, row.translations, locale),
     category: row.category,
     categorySlug: row.category_slug,
     subCategory: row.sub_category || null,
@@ -83,7 +87,14 @@ export function mapProduct(row: ProductRow): Product {
     featured: row.featured,
     rating: Number(row.rating),
     reviewCount: row.review_count,
+    translations: cleanTranslations(row.translations),
   };
+}
+
+/** Shop product lists are shown in the visitor's language; admin gets the default text. */
+async function mapAll(rows: ProductRow[], localized = true) {
+  const locale = localized ? await getLocale() : undefined;
+  return rows.map((r) => mapProduct(r, locale));
 }
 
 interface CategoryRow {
@@ -375,9 +386,9 @@ function mapMessage(row: MessageRow): Message {
 export const CATALOG_TAG = "catalog";
 const CATALOG_TTL = 300;
 
-/** Every column ProductRow uses: no search_vector, translations, embeddings, etc. */
+/** Every column ProductRow uses: no search_vector, embeddings, etc. */
 export const PRODUCT_COLUMNS =
-  "id, name, slug, description, category, category_slug, sub_category, sub_category_slug, origin_country, image_url, images, video_url, moq, price_tiers, stock_status, badges, specs, shipping_estimate, import_tax_rate, delivery_days_min, delivery_days_max, featured, rating, review_count, is_active";
+  "id, name, slug, description, category, category_slug, sub_category, sub_category_slug, origin_country, image_url, images, video_url, moq, price_tiers, stock_status, badges, specs, shipping_estimate, import_tax_rate, delivery_days_min, delivery_days_max, featured, rating, review_count, is_active, translations";
 
 const CATEGORY_COLUMNS = "id, name, slug, icon, product_count, description";
 const SUB_CATEGORY_COLUMNS =
@@ -397,24 +408,28 @@ async function orFallback<R>(read: Promise<R>, fallback: R): Promise<R> {
 }
 
 // --- Products ---
+//
+// The cache keeps raw rows (all languages); each request then picks the
+// visitor's language with mapAll / mapProduct, so one cached copy serves
+// every locale.
 
-const readActiveProducts = cachedCatalog("products:active", async () => {
-  const { data, error } = await createPublicClient()
-    .from("products")
-    .select(PRODUCT_COLUMNS)
-    .eq("is_active", true)
-    .order("created_at", { ascending: false });
+async function selectProducts(build: (q: ReturnType<ReturnType<typeof createPublicClient>["from"]>) => PromiseLike<{ data: unknown; error: unknown }>) {
+  const { data, error } = await build(createPublicClient().from("products"));
   if (error) throw error;
-  return ((data ?? []) as ProductRow[]).map(mapProduct);
-});
+  return (data ?? []) as ProductRow[];
+}
+
+const readActiveProducts = cachedCatalog("products:active", () =>
+  selectProducts((q) => q.select(PRODUCT_COLUMNS).eq("is_active", true).order("created_at", { ascending: false }))
+);
 
 /** All active products, newest first (public pages; cached). */
-export async function getProducts(): Promise<Product[]> {
-  return orFallback(readActiveProducts(), []);
+export async function getProducts({ localized = true } = {}): Promise<Product[]> {
+  return mapAll(await orFallback(readActiveProducts(), []), localized);
 }
 
 /** Same list, read fresh from the database (admin pages). */
-export async function getProductsFresh(): Promise<Product[]> {
+export async function getProductsFresh({ localized = false } = {}): Promise<Product[]> {
   const supabase = await createClient();
   const { data, error } = await supabase
     .from("products")
@@ -423,66 +438,62 @@ export async function getProductsFresh(): Promise<Product[]> {
     .order("created_at", { ascending: false });
 
   if (error || !data) return [];
-  return (data as ProductRow[]).map(mapProduct);
+  return mapAll(data as ProductRow[], localized);
 }
 
-const readFeaturedProducts = cachedCatalog("products:featured", async (limit: number) => {
-  const { data, error } = await createPublicClient()
-    .from("products")
-    .select(PRODUCT_COLUMNS)
-    .eq("is_active", true)
-    .eq("featured", true)
-    .order("rating", { ascending: false })
-    .limit(limit);
-  if (error) throw error;
-  return ((data ?? []) as ProductRow[]).map(mapProduct);
-});
+const readFeaturedProducts = cachedCatalog("products:featured", (limit: number) =>
+  selectProducts((q) =>
+    q.select(PRODUCT_COLUMNS).eq("is_active", true).eq("featured", true).order("rating", { ascending: false }).limit(limit)
+  )
+);
 
 export async function getFeaturedProducts(limit = 8): Promise<Product[]> {
-  return orFallback(readFeaturedProducts(limit), []);
+  return mapAll(await orFallback(readFeaturedProducts(limit), []));
 }
 
 const readProductBySlug = cachedCatalog("products:slug", async (slug: string) => {
-  const { data, error } = await createPublicClient()
-    .from("products")
-    .select(PRODUCT_COLUMNS)
-    .eq("slug", slug)
-    .eq("is_active", true)
-    .maybeSingle();
-  if (error) throw error;
-  return data ? mapProduct(data as ProductRow) : null;
+  const rows = await selectProducts((q) => q.select(PRODUCT_COLUMNS).eq("slug", slug).eq("is_active", true).limit(1));
+  return rows[0] ?? null;
 });
 
 export async function getProductBySlug(slug: string): Promise<Product | null> {
-  return orFallback(readProductBySlug(slug), null);
+  const row = await orFallback(readProductBySlug(slug), null);
+  return row ? mapProduct(row, await getLocale()) : null;
 }
 
-const readProductsByCategory = cachedCatalog("products:category", async (categorySlug: string) => {
-  const { data, error } = await createPublicClient()
-    .from("products")
-    .select(PRODUCT_COLUMNS)
-    .eq("category_slug", categorySlug)
-    .eq("is_active", true)
-    .order("created_at", { ascending: false });
-  if (error) throw error;
-  return ((data ?? []) as ProductRow[]).map(mapProduct);
-});
-
-export async function getProductsByCategory(categorySlug: string): Promise<Product[]> {
-  return orFallback(readProductsByCategory(categorySlug), []);
-}
-
-export async function getProductsBySubCategory(subCategorySlug: string): Promise<Product[]> {
+/** Admin: products imported from a CSV that still need photos (hidden from the shop). */
+export async function getDraftProducts({ localized = true } = {}): Promise<Product[]> {
   const supabase = await createClient();
   const { data, error } = await supabase
     .from("products")
     .select(PRODUCT_COLUMNS)
-    .eq("sub_category_slug", subCategorySlug)
-    .eq("is_active", true)
-    .order("created_at", { ascending: false });
+    .eq("is_active", false)
+    .eq("images", "[]")
+    .order("created_at", { ascending: false })
+    .limit(500);
 
   if (error || !data) return [];
-  return (data as ProductRow[]).map(mapProduct);
+  return mapAll(data as ProductRow[], localized);
+}
+
+const readProductsByCategory = cachedCatalog("products:category", (categorySlug: string) =>
+  selectProducts((q) =>
+    q.select(PRODUCT_COLUMNS).eq("category_slug", categorySlug).eq("is_active", true).order("created_at", { ascending: false })
+  )
+);
+
+export async function getProductsByCategory(categorySlug: string): Promise<Product[]> {
+  return mapAll(await orFallback(readProductsByCategory(categorySlug), []));
+}
+
+const readProductsBySubCategory = cachedCatalog("products:sub-category", (subCategorySlug: string) =>
+  selectProducts((q) =>
+    q.select(PRODUCT_COLUMNS).eq("sub_category_slug", subCategorySlug).eq("is_active", true).order("created_at", { ascending: false })
+  )
+);
+
+export async function getProductsBySubCategory(subCategorySlug: string): Promise<Product[]> {
+  return mapAll(await orFallback(readProductsBySubCategory(subCategorySlug), []));
 }
 
 // --- Categories ---
@@ -1092,21 +1103,14 @@ export async function getCustomerDashboardStats(customerId: string): Promise<{
 
 const readRelatedProducts = cachedCatalog(
   "products:related",
-  async (categorySlug: string, productId: string, limit: number) => {
-    const { data, error } = await createPublicClient()
-      .from("products")
-      .select(PRODUCT_COLUMNS)
-      .eq("category_slug", categorySlug)
-      .eq("is_active", true)
-      .neq("id", productId)
-      .limit(limit);
-    if (error) throw error;
-    return ((data ?? []) as ProductRow[]).map(mapProduct);
-  }
+  (categorySlug: string, productId: string, limit: number) =>
+    selectProducts((q) =>
+      q.select(PRODUCT_COLUMNS).eq("category_slug", categorySlug).eq("is_active", true).neq("id", productId).limit(limit)
+    )
 );
 
 export async function getRelatedProducts(product: Product, limit = 4): Promise<Product[]> {
-  return orFallback(readRelatedProducts(product.categorySlug, product.id, limit), []);
+  return mapAll(await orFallback(readRelatedProducts(product.categorySlug, product.id, limit), []));
 }
 
 // --- Purchase Requests ---
@@ -1194,4 +1198,20 @@ export async function getCountries(): Promise<Array<{ id: number; name: string; 
 
   if (error || !data) return [];
   return data as Array<{ id: number; name: string; code: string; region: string }>;
+}
+
+/**
+ * What a product card and the list filters need, nothing more. Lists send
+ * every product to the browser: full descriptions, translations and specs
+ * made /products weigh 8 MB.
+ */
+export function toCard(p: Product): Product {
+  return {
+    ...p,
+    description: p.description.length > 200 ? `${p.description.slice(0, 200)}…` : p.description,
+    images: p.images.slice(0, 1),
+    specs: [],
+    videoUrl: null,
+    translations: undefined,
+  };
 }

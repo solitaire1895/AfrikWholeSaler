@@ -4,7 +4,7 @@ import { rateLimit } from "@/lib/rate-limit";
 import { te } from "@/i18n/errors";
 import { revalidatePath } from "next/cache";
 import { after } from "next/server";
-import { sendOrderPlacedEmail } from "@/lib/email";
+import { sendOrderPlacedEmail, sendStaffOrderConfirmedAlert } from "@/lib/email";
 import { getLocale } from "@/i18n/server";
 import { cookies } from "next/headers";
 import { createClient } from "@/lib/supabase/server";
@@ -48,13 +48,14 @@ export async function getCart(): Promise<CartLine[]> {
     .order("created_at", { ascending: true });
 
   if (error || !data) return [];
+  const locale = await getLocale();
 
   return data
     .filter((row) => row.products && (row.products as unknown as ProductRow).is_active)
     .map((row) => ({
       productId: row.product_id,
       quantity: row.quantity,
-      product: mapProduct(row.products as unknown as ProductRow),
+      product: mapProduct(row.products as unknown as ProductRow, locale),
     }));
 }
 
@@ -304,8 +305,11 @@ export async function placeOrder(
   await supabase.from("profiles").update({ locale: shopLocale }).eq("id", user.id).then(() => undefined, () => undefined);
 
   // Confirmation email, sent after the response so checkout isn't slowed down.
+  // Orders that go straight to payment are confirmed by the payment email instead.
   const placedId = order.id;
-  after(() => sendOrderPlacedEmail(placedId, { paidWithWallet: paid }));
+  if (paid || awaitingPrice) after(() => sendOrderPlacedEmail(placedId, { paidWithWallet: paid }));
+  // Paid in full with the wallet: confirmed already — alert the team.
+  if (paid) after(() => sendStaffOrderConfirmedAlert(placedId, { kind: "full" }));
 
   revalidatePath("/cart");
   revalidatePath("/dashboard/orders");
@@ -357,6 +361,44 @@ async function recordAffiliateCommissions(
   if (rows.length) await admin.from("affiliate_commissions").insert(rows);
 }
 
+/** Statuses a customer can still cancel from (sourcing hasn't started). */
+const CANCELLABLE = ["pending", "confirmed"];
+
+/**
+ * Customer: cancels one of their orders before sourcing starts. Paid amounts
+ * are refunded by staff; wallet spend and affiliate commissions are reversed
+ * by the database (supabase/affiliates.sql).
+ */
+export async function cancelOrder(orderId: string): Promise<Result<{ wasPaid: boolean }>> {
+  const { supabase, user } = await requireUser();
+  if (!user) return { success: false, error: await te("Unauthorized") };
+  if (!(await rateLimit(`cancel:${user.id}`, 20, 600))) return { success: false, error: await te("Too many requests. Please wait a moment and try again.") };
+
+  // RLS: customers only read their own orders.
+  const { data: order } = await supabase
+    .from("orders")
+    .select("id, status, payment_status, amount_paid")
+    .eq("id", orderId)
+    .maybeSingle();
+  if (!order) return { success: false, error: await te("Order not found.") };
+  if (!CANCELLABLE.includes(order.status)) {
+    return { success: false, error: await te("This order can no longer be cancelled: it's already being shipped.") };
+  }
+
+  const admin = createAdminClient();
+  const { error } = await admin
+    .from("orders")
+    .update({ status: "cancelled", updated_at: new Date().toISOString() })
+    .eq("id", order.id)
+    .in("status", CANCELLABLE);
+  if (error) return { success: false, error: error.message };
+
+  revalidatePath("/dashboard/orders");
+  revalidatePath("/admin/orders");
+  const wasPaid = order.payment_status === "paid" || order.payment_status === "partial" || Number(order.amount_paid ?? 0) > 0;
+  return { success: true, data: { wasPaid } };
+}
+
 /** Staff: set the final price of a "price on request" order so the customer can pay. */
 export async function confirmOrderPrice(orderId: string, totalAmount: number): Promise<Result> {
   const { supabase, user } = await requireUser();
@@ -372,7 +414,7 @@ export async function confirmOrderPrice(orderId: string, totalAmount: number): P
     .update({
       total_amount: Math.round(totalAmount * 100) / 100,
       awaiting_price: false,
-      status: "confirmed",
+      // Stays "pending": the payment confirms it (and alerts the team).
       updated_at: new Date().toISOString(),
     })
     .eq("id", orderId);
