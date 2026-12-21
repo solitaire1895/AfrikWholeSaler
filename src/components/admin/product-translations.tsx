@@ -81,38 +81,59 @@ export function indexPendingPhotos(productIds?: string[], onProgress?: (done: nu
   return run;
 }
 
+/** Embeddings saved per request. */
+const SAVE_EVERY = 25;
+
 async function runIndexing(productIds?: string[], onProgress?: (done: number) => void): Promise<number> {
   const { embedBlob, MODEL_TAG } = await import("@/lib/visual-search-client");
   const only = productIds?.length ? `&ids=${productIds.slice(0, 50).join(",")}` : "";
   let total = 0;
-  const failed = new Set<string>();
-  for (let round = 0; round < 500; round++) {
+  // Photos already handled this run (saved or unreadable): never twice.
+  const tried = new Set<string>();
+
+  async function save(batch: { id: string; url: string; embedding: number[] }[]) {
+    if (batch.length === 0) return;
+    const res = await fetch("/api/search/image/index", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: MODEL_TAG, items: batch }),
+    });
+    if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error || String(res.status));
+    total += batch.length;
+    onProgress?.(total);
+  }
+
+  const download = (url: string) =>
+    fetch(url, { mode: "cors" }).then((r) => (r.ok ? r.blob() : Promise.reject(new Error(String(r.status)))));
+
+  // One scan lists every pending photo; a second round only picks up photos
+  // added while this one ran (or more than the 5000 listed per scan).
+  for (let round = 0; round < 20; round++) {
     const res = await fetch(`/api/search/image/index?model=${MODEL_TAG}${only}`, { cache: "no-store" });
     const json = (await res.json().catch(() => ({}))) as { items?: { id: string; url: string }[]; error?: string };
     if (!res.ok) throw new Error(json.error || String(res.status));
-    const items = (json.items ?? []).filter((i) => !failed.has(i.id));
+    const items = (json.items ?? []).filter((i) => !tried.has(i.id));
+    items.forEach((i) => tried.add(i.id));
     if (items.length === 0) break;
 
-    const batch: { id: string; url: string; embedding: number[] }[] = [];
-    for (const item of items) {
+    let batch: { id: string; url: string; embedding: number[] }[] = [];
+    // The next photo downloads while the current one is being embedded.
+    let next = download(items[0].url).catch((e: unknown) => e as Error);
+    for (let i = 0; i < items.length; i++) {
+      const photo = await next;
+      if (i + 1 < items.length) next = download(items[i + 1].url).catch((e: unknown) => e as Error);
       try {
-        const photo = await fetch(item.url, { mode: "cors" });
-        if (!photo.ok) throw new Error(String(photo.status));
-        batch.push({ ...item, embedding: await embedBlob(await photo.blob()) });
+        if (photo instanceof Error) throw photo;
+        batch.push({ ...items[i], embedding: await embedBlob(photo) });
       } catch {
-        failed.add(item.id); // unreadable photo: skip it this run
+        // unreadable photo: skipped this run
+      }
+      if (batch.length >= SAVE_EVERY) {
+        await save(batch);
+        batch = [];
       }
     }
-    if (batch.length) {
-      const save = await fetch("/api/search/image/index", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: MODEL_TAG, items: batch }),
-      });
-      if (!save.ok) throw new Error(((await save.json().catch(() => ({}))) as { error?: string }).error || String(save.status));
-      total += batch.length;
-      onProgress?.(total);
-    }
+    await save(batch);
     if (only) break; // a save's own products: one pass is enough
   }
   return total;

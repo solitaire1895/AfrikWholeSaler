@@ -3,7 +3,7 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { indexKey, parseEmbedding, pendingProductPhotos, toVector } from "@/lib/visual-search";
 
 // Admin only. The admin's browser computes the embeddings:
-// GET  ?model=… → next product photos to index (+ how many remain)
+// GET  ?model=…[&ids=…] → product photos still to index (+ how many remain)
 // POST { model, items: [{ id, url, embedding }] } → stores them
 
 async function isAdmin() {
@@ -25,7 +25,9 @@ export async function GET(request: Request) {
   if (!MODEL.test(model)) return Response.json({ error: "bad_model" }, { status: 400 });
   // ?ids=a,b: only these products (after a save), instead of the whole catalogue.
   const ids = (params.get("ids") ?? "").split(",").filter((id) => /^[0-9a-f-]{36}$/i.test(id));
-  return Response.json(await pendingProductPhotos(model, 40, ids.length ? ids : undefined), {
+  // Whole catalogue: every pending photo in one answer (id + url, ~150 bytes
+  // each), so a run scans the tables once instead of once per batch.
+  return Response.json(await pendingProductPhotos(model, ids.length ? 50 : 5000, ids.length ? ids : undefined), {
     headers: { "Cache-Control": "no-store" },
   });
 }
