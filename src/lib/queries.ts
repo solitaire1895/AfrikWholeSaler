@@ -419,16 +419,7 @@ async function selectProducts(build: (q: ReturnType<ReturnType<typeof createPubl
   return (data ?? []) as ProductRow[];
 }
 
-const readActiveProducts = cachedCatalog("products:active", () =>
-  selectProducts((q) => q.select(PRODUCT_COLUMNS).eq("is_active", true).order("created_at", { ascending: false }))
-);
-
-/** All active products, newest first (public pages; cached). */
-export async function getProducts({ localized = true } = {}): Promise<Product[]> {
-  return mapAll(await orFallback(readActiveProducts(), []), localized);
-}
-
-/** Same list, read fresh from the database (admin pages). */
+/** All active products, read fresh from the database (admin pages). */
 export async function getProductsFresh({ localized = false } = {}): Promise<Product[]> {
   const supabase = await createClient();
   const { data, error } = await supabase
@@ -476,24 +467,85 @@ export async function getDraftProducts({ localized = true } = {}): Promise<Produ
   return mapAll(data as ProductRow[], localized);
 }
 
-const readProductsByCategory = cachedCatalog("products:category", (categorySlug: string) =>
-  selectProducts((q) =>
-    q.select(PRODUCT_COLUMNS).eq("category_slug", categorySlug).eq("is_active", true).order("created_at", { ascending: false })
-  )
-);
+// --- Product lists (shop): 48 at a time, filtered and sorted in the database ---
+//
+// /products and the category pages used to send every matching product to the
+// browser (4,167 products, ~3.6 MB) and filter there. They now ask for one
+// page at a time; "Show more" calls /api/products for the next one.
 
-export async function getProductsByCategory(categorySlug: string): Promise<Product[]> {
-  return mapAll(await orFallback(readProductsByCategory(categorySlug), []));
+export const LIST_PAGE_SIZE = 48;
+export const LIST_SORTS = ["featured", "price-low", "price-high", "rating"] as const;
+export type ListSort = (typeof LIST_SORTS)[number];
+/** ?filter= values of /products and the badge each one shows. */
+export const LIST_BADGES = { featured: "Featured", "best-seller": "Best Seller", new: "New" } as const;
+const STOCK_STATUSES = ["In Stock", "Low Stock", "Out of Stock", "Pre-Order"] as const;
+
+export interface ListQuery {
+  category: string | null;
+  sub: string | null;
+  stock: (typeof STOCK_STATUSES)[number] | null;
+  badge: keyof typeof LIST_BADGES | null;
+  sort: ListSort;
+  q: string;
+  offset: number;
 }
 
-const readProductsBySubCategory = cachedCatalog("products:sub-category", (subCategorySlug: string) =>
-  selectProducts((q) =>
-    q.select(PRODUCT_COLUMNS).eq("sub_category_slug", subCategorySlug).eq("is_active", true).order("created_at", { ascending: false })
-  )
-);
+const slugParam = (v: string | null | undefined) => (v && /^[a-z0-9-]{1,100}$/.test(v) ? v : null);
 
-export async function getProductsBySubCategory(subCategorySlug: string): Promise<Product[]> {
-  return mapAll(await orFallback(readProductsBySubCategory(subCategorySlug), []));
+/** Reads a list request from URL parameters; anything unknown falls back to "all". */
+export function parseListQuery(get: (name: string) => string | null | undefined): ListQuery {
+  const stock = get("stock");
+  const badge = get("filter");
+  const sort = get("sort");
+  return {
+    category: slugParam(get("category")),
+    sub: slugParam(get("sub")),
+    stock: (STOCK_STATUSES as readonly string[]).includes(stock ?? "") ? (stock as ListQuery["stock"]) : null,
+    badge: badge && badge in LIST_BADGES ? (badge as ListQuery["badge"]) : null,
+    sort: (LIST_SORTS as readonly string[]).includes(sort ?? "") ? (sort as ListSort) : "featured",
+    // Characters that would change the meaning of the database filter are dropped.
+    q: (get("q") ?? "").replace(/[,()*%\\:"']/g, " ").replace(/\s+/g, " ").trim().slice(0, 80),
+    offset: Math.min(10_000, Math.max(0, Math.floor(Number(get("offset")) || 0))),
+  };
+}
+
+/** Columns a product card needs (no specs, video or anything the card doesn't show). */
+const CARD_COLUMNS =
+  "id, name, slug, description, category, category_slug, sub_category, sub_category_slug, origin_country, image_url, images, moq, price_tiers, stock_status, badges, shipping_estimate, import_tax_rate, delivery_days_min, delivery_days_max, featured, rating, review_count, translations";
+
+async function readListPage(category: string | null, sub: string | null, stock: string | null, badge: string | null, sort: ListSort, q: string, offset: number) {
+  let query = createPublicClient().from("products").select(CARD_COLUMNS, { count: "exact" }).eq("is_active", true);
+  if (category) query = query.eq("category_slug", category);
+  if (sub) query = query.eq("sub_category_slug", sub);
+  if (stock) query = query.eq("stock_status", stock);
+  if (badge) query = query.filter("badges", "cs", JSON.stringify([LIST_BADGES[badge as keyof typeof LIST_BADGES]]));
+  if (q) query = query.or(`name.ilike.*${q}*,description.ilike.*${q}*,category.ilike.*${q}*`);
+  // Same orders as the browser used: first price tier, rating, or featured first then newest.
+  if (sort === "price-low" || sort === "price-high") {
+    query = query.order("price_tiers->0->price", { ascending: sort === "price-low", nullsFirst: false });
+  } else if (sort === "rating") {
+    query = query.order("rating", { ascending: false });
+  } else {
+    query = query.order("featured", { ascending: false }).order("created_at", { ascending: false });
+  }
+  // Ties: newest first, like the old list; the id keeps pages stable.
+  if (sort !== "featured") query = query.order("created_at", { ascending: false });
+  const { data, error, count } = await query.order("id").range(offset, offset + LIST_PAGE_SIZE - 1);
+  if (error) throw error;
+  return { rows: (data ?? []) as unknown as ProductRow[], total: count ?? 0 };
+}
+
+// Lists without a search are cached (a few hundred combinations at most);
+// typed searches are not, there would be one entry per text typed.
+const readListPageCached = cachedCatalog("products:list", readListPage);
+
+/** One page of a shop product list, as cards in the visitor's language, and how many match in all. */
+export async function listProducts(query: ListQuery, locale?: Locale): Promise<{ items: Product[]; total: number }> {
+  const { category, sub, stock, badge, sort, q, offset } = query;
+  const read = q ? readListPage : readListPageCached;
+  const { rows, total } = await orFallback(read(category, sub, stock, badge, sort, q, offset), { rows: [], total: 0 });
+  const lang = locale ?? (await getLocale());
+  return { items: rows.map((r) => toCard(mapProduct(r, lang))), total };
 }
 
 // --- Categories ---
