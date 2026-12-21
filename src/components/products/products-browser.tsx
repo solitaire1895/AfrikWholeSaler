@@ -3,11 +3,9 @@
 import { NotFoundChat } from "@/components/search/not-found-chat";
 import { CameraSearchButton } from "@/components/search/camera-search";
 
-import { useState, useMemo } from "react";
-
-const PAGE_SIZE = 48;
-import { useSearchParams } from "next/navigation";
-import { Search, SlidersHorizontal, X, Package } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { Loader2, Search, SlidersHorizontal, X, Package } from "lucide-react";
 import { Navbar } from "@/components/layout/navbar";
 import { Footer } from "@/components/layout/footer";
 import { ProductCard } from "@/components/product/product-card";
@@ -23,109 +21,100 @@ const stockStatuses: StockStatus[] = [
   "Pre-Order",
 ];
 
+/** URL parameters the list reads (also sent to /api/products for "Show more"). */
+const LIST_PARAMS = ["category", "sub", "stock", "filter", "sort", "q"] as const;
+
+/**
+ * The server sends the first 48 products matching the address
+ * (/products?category=…&sub=…&stock=…&sort=…&q=…), already filtered and
+ * sorted. Changing a filter changes the address, and the server sends the
+ * new first page; "Show more" asks /api/products for the next 48.
+ */
 export function ProductsBrowser({
-  products,
+  initial,
   categories,
   subCategories,
 }: {
-  products: Product[];
+  initial: { items: Product[]; total: number };
   categories: Category[];
   subCategories: SubCategory[];
 }) {
   const searchParams = useSearchParams();
-  const { t, format } = useI18n();
+  const pathname = usePathname();
+  const router = useRouter();
+  const { t, format, locale } = useI18n();
   const L = t.catalog.list;
-  const initialCategory = searchParams.get("category") || "all";
-  const initialFilter = searchParams.get("filter") || "all";
+  const [isPending, startTransition] = useTransition();
 
-  const [search, setSearch] = useState("");
-  const [selectedCategory, setSelectedCategory] = useState(initialCategory);
-  const [selectedSubCategory, setSelectedSubCategory] = useState<string>("all");
-  const [selectedStock, setSelectedStock] = useState<string>("all");
-  const [sortBy, setSortBy] = useState<string>("featured");
+  const selectedCategory = searchParams.get("category") || "all";
+  const selectedSubCategory = searchParams.get("sub") || "all";
+  const selectedStock = searchParams.get("stock") || "all";
+  const sortBy = searchParams.get("sort") || "featured";
+  const urlSearch = searchParams.get("q") || "";
+
+  const [search, setSearch] = useState(urlSearch);
   const [showFilters, setShowFilters] = useState(false);
 
-  const activeCount = [selectedCategory !== "all", selectedSubCategory !== "all", selectedStock !== "all"].filter(Boolean).length;
-  const clearFilters = () => {
-    setSelectedCategory("all");
-    setSelectedSubCategory("all");
-    setSelectedStock("all");
+  /** Changes some list parameters ("all" or "" removes one) and loads that list. */
+  const setParams = (changes: Partial<Record<(typeof LIST_PARAMS)[number], string>>) => {
+    const next = new URLSearchParams(searchParams.toString());
+    for (const [k, v] of Object.entries(changes)) {
+      if (!v || v === "all" || (k === "sort" && v === "featured")) next.delete(k);
+      else next.set(k, v);
+    }
+    const qs = next.toString();
+    startTransition(() => router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false }));
   };
 
-  const filteredProducts = useMemo(() => {
-    let result = [...products];
+  // The search box asks the server 0.3 s after typing stops.
+  const typed = useRef(false);
+  useEffect(() => {
+    if (!typed.current) return;
+    const id = setTimeout(() => setParams({ q: search.trim() }), 300);
+    return () => clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only when the text changes
+  }, [search]);
+  const onSearch = (value: string) => {
+    typed.current = true;
+    setSearch(value);
+  };
 
-    // Category filter
-    if (selectedCategory !== "all") {
-      result = result.filter((p) => p.categorySlug === selectedCategory);
-    }
+  const activeCount = [selectedCategory !== "all", selectedSubCategory !== "all", selectedStock !== "all"].filter(Boolean).length;
+  const clearFilters = () => setParams({ category: "all", sub: "all", stock: "all" });
 
-    // Sub-category filter
-    if (selectedSubCategory !== "all") {
-      result = result.filter((p) => p.subCategorySlug === selectedSubCategory);
-    }
+  // Pages added with "Show more", for the list currently in the address.
+  const listKey = LIST_PARAMS.map((k) => searchParams.get(k) ?? "").join("|");
+  const [more, setMore] = useState<{ key: string; items: Product[] }>({ key: "", items: [] });
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState(false);
+  const shownProducts = useMemo(
+    () => (more.key === listKey ? [...initial.items, ...more.items] : initial.items),
+    [initial.items, more, listKey]
+  );
+  const total = initial.total;
 
-    // Badge filter (featured, best-seller, new)
-    if (initialFilter !== "all") {
-      const filterMap: Record<string, string> = {
-        featured: "Featured",
-        "best-seller": "Best Seller",
-        new: "New",
-      };
-      const badge = filterMap[initialFilter];
-      if (badge) {
-        result = result.filter((p) => p.badges.includes(badge as Product["badges"][number]));
+  async function showMore() {
+    setLoadingMore(true);
+    setMoreError(false);
+    try {
+      const params = new URLSearchParams();
+      for (const k of LIST_PARAMS) {
+        const v = searchParams.get(k);
+        if (v) params.set(k, v);
       }
+      params.set("offset", String(shownProducts.length));
+      params.set("lang", locale);
+      const res = await fetch(`/api/products?${params}`);
+      if (!res.ok) throw new Error(String(res.status));
+      const json = (await res.json()) as { items: Product[] };
+      const loaded = more.key === listKey ? more.items : [];
+      setMore({ key: listKey, items: [...loaded, ...json.items] });
+    } catch {
+      setMoreError(true);
+    } finally {
+      setLoadingMore(false);
     }
-
-    // Stock filter
-    if (selectedStock !== "all") {
-      result = result.filter((p) => p.stockStatus === selectedStock);
-    }
-
-    // Search filter
-    if (search.trim()) {
-      const query = search.toLowerCase();
-      result = result.filter(
-        (p) =>
-          p.name.toLowerCase().includes(query) ||
-          p.description.toLowerCase().includes(query) ||
-          p.category.toLowerCase().includes(query)
-      );
-    }
-
-    // Sort
-    switch (sortBy) {
-      case "price-low":
-        result.sort(
-          (a, b) =>
-            (a.priceTiers[0]?.price ?? 0) - (b.priceTiers[0]?.price ?? 0)
-        );
-        break;
-      case "price-high":
-        result.sort(
-          (a, b) =>
-            (b.priceTiers[0]?.price ?? 0) - (a.priceTiers[0]?.price ?? 0)
-        );
-        break;
-      case "rating":
-        result.sort((a, b) => b.rating - a.rating);
-        break;
-      case "featured":
-      default:
-        result.sort((a, b) => (b.featured ? 1 : 0) - (a.featured ? 1 : 0));
-        break;
-    }
-
-    return result;
-  }, [search, selectedCategory, selectedSubCategory, selectedStock, sortBy, initialFilter, products]);
-
-  // Get sub-categories for the selected category
-  // Render a page of cards at a time: all ~900 at once made an 8 MB page.
-  // A filter or sort change starts again from the first page.
-  const filterKey = filteredProducts.map((p) => p.id).join(",").slice(0, 2000) + filteredProducts.length;
-  const [shown, setShown] = useState({ key: "", n: PAGE_SIZE });
-  const visible = shown.key === filterKey ? shown.n : PAGE_SIZE;
+  }
 
   const availableSubCategories = useMemo(() => {
     if (selectedCategory === "all") return [];
@@ -145,10 +134,7 @@ export function ProductsBrowser({
         <FilterOption
           label={L.allCategories}
           active={selectedCategory === "all"}
-          onClick={() => {
-            setSelectedCategory("all");
-            setSelectedSubCategory("all");
-          }}
+          onClick={() => setParams({ category: "all", sub: "all" })}
         />
         {categories.map((cat) => (
           <FilterOption
@@ -156,37 +142,34 @@ export function ProductsBrowser({
             label={categoryName(t, cat.slug, cat.name)}
             count={cat.productCount}
             active={selectedCategory === cat.slug}
-            onClick={() => {
-              setSelectedCategory(cat.slug);
-              setSelectedSubCategory("all");
-            }}
+            onClick={() => setParams({ category: cat.slug, sub: "all" })}
           />
         ))}
       </FilterSection>
 
       {availableSubCategories.length > 0 && (
         <FilterSection title={L.subCategories}>
-          <FilterOption label={L.allSubCategories} active={selectedSubCategory === "all"} onClick={() => setSelectedSubCategory("all")} />
+          <FilterOption label={L.allSubCategories} active={selectedSubCategory === "all"} onClick={() => setParams({ sub: "all" })} />
           {availableSubCategories.map((subCat) => (
             <FilterOption
               key={subCat.id}
               label={subCategoryName(t, subCat.slug, subCat.name)}
               count={subCat.productCount}
               active={selectedSubCategory === subCat.slug}
-              onClick={() => setSelectedSubCategory(subCat.slug)}
+              onClick={() => setParams({ sub: subCat.slug })}
             />
           ))}
         </FilterSection>
       )}
 
       <FilterSection title={L.availability}>
-        <FilterOption label={L.all} active={selectedStock === "all"} onClick={() => setSelectedStock("all")} />
+        <FilterOption label={L.all} active={selectedStock === "all"} onClick={() => setParams({ stock: "all" })} />
         {stockStatuses.map((status) => (
           <FilterOption
             key={status}
             label={t.catalog.stock[status]}
             active={selectedStock === status}
-            onClick={() => setSelectedStock(status)}
+            onClick={() => setParams({ stock: status })}
           />
         ))}
       </FilterSection>
@@ -211,7 +194,7 @@ export function ProductsBrowser({
             </h1>
             <p className="mt-2 text-text-secondary">
               {L.lead}{" "}
-              {filteredProducts.length === 1 ? L.foundOne : format(L.found, { n: filteredProducts.length })}
+              {total === 1 ? L.foundOne : format(L.found, { n: total })}
             </p>
           </div>
         </div>
@@ -225,13 +208,13 @@ export function ProductsBrowser({
                 type="text"
                 placeholder={L.searchPlaceholder}
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => onSearch(e.target.value)}
                 className="h-12 w-full rounded-full border border-border bg-surface pl-11 pr-20 text-sm text-text-primary placeholder:text-text-disabled transition-all focus:border-brand focus:outline-none focus:ring-2 focus:ring-brand/20"
               />
               <div className="absolute right-2 top-1/2 flex -translate-y-1/2 items-center gap-0.5">
                 {search && (
                   <button
-                    onClick={() => setSearch("")}
+                    onClick={() => onSearch("")}
                     aria-label={L.clear}
                     className="flex h-8 w-8 items-center justify-center rounded-full text-text-disabled hover:bg-surface-secondary hover:text-text-primary"
                   >
@@ -245,7 +228,7 @@ export function ProductsBrowser({
             <div className="flex gap-3">
               <select
                 value={sortBy}
-                onChange={(e) => setSortBy(e.target.value)}
+                onChange={(e) => setParams({ sort: e.target.value })}
                 className="h-12 flex-1 cursor-pointer rounded-full border border-border bg-surface px-5 text-sm text-text-primary focus:border-brand focus:outline-none sm:flex-none"
               >
                 <option value="featured">{L.sortFeatured}</option>
@@ -276,10 +259,7 @@ export function ProductsBrowser({
                 <FilterChip
                   label={activeCategoryName}
                   removeLabel={L.clear}
-                  onRemove={() => {
-                    setSelectedCategory("all");
-                    setSelectedSubCategory("all");
-                  }}
+                  onRemove={() => setParams({ category: "all", sub: "all" })}
                 />
               )}
               {selectedSubCategory !== "all" && (
@@ -289,14 +269,14 @@ export function ProductsBrowser({
                     return sc ? subCategoryName(t, sc.slug, sc.name) : selectedSubCategory;
                   })()}
                   removeLabel={L.clear}
-                  onRemove={() => setSelectedSubCategory("all")}
+                  onRemove={() => setParams({ sub: "all" })}
                 />
               )}
               {selectedStock !== "all" && (
                 <FilterChip
                   label={t.catalog.stock[selectedStock as StockStatus] ?? selectedStock}
                   removeLabel={L.clear}
-                  onRemove={() => setSelectedStock("all")}
+                  onRemove={() => setParams({ stock: "all" })}
                 />
               )}
               <button onClick={clearFilters} className="ml-1 text-xs font-medium text-brand underline-offset-2 hover:underline">
@@ -330,7 +310,7 @@ export function ProductsBrowser({
                     onClick={() => setShowFilters(false)}
                     className="h-12 flex-1 rounded-full bg-brand text-sm font-semibold text-white shadow-[var(--shadow-button)] transition-colors hover:bg-brand-hover"
                   >
-                    {filteredProducts.length === 1 ? L.showResultsOne : format(L.showResults, { n: filteredProducts.length })}
+                    {total === 1 ? L.showResultsOne : format(L.showResults, { n: total })}
                   </button>
                 </div>
               }
@@ -339,20 +319,24 @@ export function ProductsBrowser({
             </FilterDrawer>
 
             {/* Product Grid */}
-            <div className="flex-1">
-              {filteredProducts.length > 0 ? (
+            <div className={`relative flex-1 transition-opacity ${isPending ? "opacity-50" : ""}`} aria-busy={isPending}>
+              {isPending && <Loader2 className="absolute left-1/2 top-10 z-10 h-7 w-7 -translate-x-1/2 animate-spin text-brand" />}
+              {shownProducts.length > 0 ? (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-                  {filteredProducts.slice(0, visible).map((product) => (
+                  {shownProducts.map((product) => (
                     <ProductCard key={product.id} product={product} />
                   ))}
-                  {filteredProducts.length > visible && (
-                    <div className="col-span-full flex justify-center pt-4">
+                  {total > shownProducts.length && (
+                    <div className="col-span-full flex flex-col items-center gap-2 pt-4">
                       <button
-                        onClick={() => setShown({ key: filterKey, n: visible + PAGE_SIZE })}
-                        className="h-11 rounded-full border border-border bg-surface px-6 text-sm font-semibold text-navy transition-colors hover:bg-surface-secondary"
+                        onClick={showMore}
+                        disabled={loadingMore}
+                        className="flex h-11 items-center gap-2 rounded-full border border-border bg-surface px-6 text-sm font-semibold text-navy transition-colors hover:bg-surface-secondary disabled:opacity-60"
                       >
-                        {format(L.showMore, { n: filteredProducts.length - visible })}
+                        {loadingMore && <Loader2 className="h-4 w-4 animate-spin" />}
+                        {format(L.showMore, { n: total - shownProducts.length })}
                       </button>
+                      {moreError && <p role="alert" className="text-sm text-error">{t.admin.common.failed}</p>}
                     </div>
                   )}
                 </div>
@@ -361,9 +345,8 @@ export function ProductsBrowser({
                   <button
                     onClick={() => {
                       setSearch("");
-                      setSelectedCategory("all");
-                      setSelectedSubCategory("all");
-                      setSelectedStock("all");
+                      typed.current = false;
+                      startTransition(() => router.replace(pathname, { scroll: false }));
                     }}
                     className="mt-4 text-sm font-medium text-brand hover:text-brand-hover"
                   >
